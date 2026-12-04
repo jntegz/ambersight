@@ -69,7 +69,7 @@ export interface FakeOptions {
   /** Packages OSV check: "name@version" -> vuln IDs, and vuln ID -> details. */
   osv?: {
     batch?: Record<string, string[]>;
-    vulns?: Record<string, { severity?: string; summary?: string; fixed?: Record<string, string> }>;
+    vulns?: Record<string, { severity?: string; summary?: string; fixed?: Record<string, string>; /** Package -> one [introduced, fixed] pair per release line. */ ranges?: Record<string, [string, string?][]> }>;
     status?: number;
   };
   /** KV operations per namespace and hour (kvOperationsAdaptiveGroups). Default: the dataset is unavailable. */
@@ -80,6 +80,10 @@ export interface FakeOptions {
   exceeded?: { scriptName: string; datetimeHour: string; status: string; requests: number }[];
   /** KV storage per namespace (kvStorageAdaptiveGroups). Default: the dataset is unavailable. */
   kvSizes?: { namespaceId: string; bytes: number; keys: number }[];
+  /** Durable Object usage per hour (durableObjectsPeriodicGroups), or what the account refuses. Default: refused. */
+  doUsage?: { rows: { datetimeHour: string; duration: number; rowsRead?: number; rowsWritten?: number }[]; rejectRows?: boolean; maxDays?: number; /** Answer with this HTTP status instead. */ down?: number; /** The same, only for windows of more than 3 days. */ longDown?: number };
+  /** Access applications. Default: the token may not read them. */
+  accessApps?: unknown[];
 }
 
 export function fakeFetch(opts: FakeOptions = {}) {
@@ -121,10 +125,13 @@ export function fakeFetch(opts: FakeOptions = {}) {
           id,
           summary: v.summary,
           database_specific: v.severity ? { severity: v.severity } : undefined,
-          affected: Object.entries(v.fixed ?? {}).map(([pkg, fixed]) => ({
-            package: { ecosystem: 'npm', name: pkg },
-            ranges: [{ events: [{ fixed }] }],
-          })),
+          affected: [
+            ...Object.entries(v.fixed ?? {}).map(([pkg, fixed]) => ({ package: { ecosystem: 'npm', name: pkg }, ranges: [{ events: [{ fixed }] }] })),
+            // As on OSV.dev: one entry per release line, and not in the order of the versions.
+            ...Object.entries(v.ranges ?? {}).flatMap(([pkg, lines]) => lines.map(([introduced, fixed]) => ({
+              package: { ecosystem: 'npm', name: pkg }, ranges: [{ type: 'SEMVER', events: [{ introduced }, ...(fixed ? [{ fixed }] : [])] }],
+            }))),
+          ],
         }), { headers: { 'Content-Type': 'application/json' } });
       }
     }
@@ -133,6 +140,17 @@ export function fakeFetch(opts: FakeOptions = {}) {
     if (path === '/graphql') {
       const q = JSON.parse(String(init?.body)).query as string;
       // One dataset per query: answer it. Several aliased datasets: answer each, all or nothing.
+      if (q.includes('durableObjectsPeriodicGroups') && opts.doUsage) {
+        const { since, until } = JSON.parse(String(init?.body)).variables as { since: string; until: string };
+        const days = (Date.parse(until) - Date.parse(since)) / 86_400_000;
+        const refuse = (message: string) => new Response(JSON.stringify({ data: null, errors: [{ message }] }));
+        const down = opts.doUsage.down ?? (days > 3 ? opts.doUsage.longDown : undefined);
+        if (down) return new Response('<html>', { status: down });
+        if (opts.doUsage.rejectRows && q.includes('rowsRead')) return refuse('unknown field rowsRead');
+        if (opts.doUsage.maxDays && days > opts.doUsage.maxDays) return refuse('query time range is too large');
+        const inWindow = opts.doUsage.rows.filter((r) => r.datetimeHour >= since.slice(0, 13) && r.datetimeHour < until);
+        return gql({ viewer: { accounts: [{ durableObjectsPeriodicGroups: inWindow.map(({ datetimeHour, duration, ...rows }) => ({ dimensions: { datetimeHour }, sum: { duration, ...(q.includes('rowsRead') ? rows : {}) } })) }] } });
+      }
       const aliases = [...q.matchAll(/(\w+): (\w+)\(limit/g)];
       if (!aliases.length) {
         const r = answerDataset(q, opts);
@@ -182,6 +200,7 @@ export function fakeFetch(opts: FakeOptions = {}) {
       case `${a}/d1/database`: return ok([]);
       case `${a}/r2/buckets`: return ok({ buckets: [] });
       case `${a}/queues`: return ok(opts.queues ?? []);
+      case `${a}/access/apps`: if (opts.accessApps) return ok(opts.accessApps); break;
     }
     return new Response(JSON.stringify({ success: false, errors: [{ message: `no fixture for ${path}` }] }), { status: 404 });
   };

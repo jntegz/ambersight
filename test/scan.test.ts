@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultConfig } from '../src/shared/config';
+import { buildWorkerDetail } from '../src/worker/analytics';
 import { getAccountState, getSettings, setAccountState, setSettings, upsertAccount } from '../src/worker/db';
 import type { Env } from '../src/worker/env';
 import { buildOverview, buildSelfCost, buildTimeline } from '../src/worker/overview';
@@ -101,6 +102,15 @@ describe('first scan of a small fleet', () => {
     const cost = await buildSelfCost(e, 'acc1');
     expect(cost.days[0].cronRuns).toBe(1);
     expect(cost.days[0].rowsWritten).toBeGreaterThan(0);
+  });
+
+  it('names an entry point once when a route and a custom domain share it', async () => {
+    stub();
+    const { env: e } = env();
+    await scan(e, NOW);
+    const add = (kind: string, id: string) => e.DB.prepare(`INSERT INTO resources (account, kind, id, name, script) VALUES ('acc1', ?1, ?2, 'app.example.com', 'api')`).bind(kind, id);
+    await e.DB.batch([add('route', 'r-same'), add('domain', 'd-same')]);
+    expect((await buildWorkerDetail(e, 'acc1', 'api', '7d', NOW)).entryPoints.sort()).toEqual(['app.example.com', 'example.com/*']);
   });
 
   it('respects scope and module switches', async () => {
@@ -267,6 +277,20 @@ describe('setup wizard', () => {
     expect(s.accountPinned).toBe(false);
     expect(s.behindAccess).toBe(true);
     expect((await setupStatus(env({ CF_ACCOUNT_ID: 'acc1' }).env)).accountPinned).toBe(true);
+  });
+
+  it('answers the part that needs no Cloudflare call without making one', async () => {
+    const calls = stub().calls;
+    const { env: e } = env();
+    await e.DB.batch([upsertAccount(e.DB, { id: 'acc1', name: 'Test account' }), upsertAccount(e.DB, { id: 'acc2', name: 'Off', enabled: false })]);
+    const local = await setupStatus(e, { local: true, behindAccess: true });
+    expect(calls).toEqual([]);
+    expect(local).toMatchObject({ behindAccess: true, watched: ['acc1'], accounts: [{ id: 'acc1', name: 'Test account' }], email: { configured: true }, detectedPlan: null, writeScopes: null });
+    // Everything else is what the whole check says too.
+    const whole = await setupStatus(e, { behindAccess: true });
+    expect(calls.length).toBeGreaterThan(0);
+    const { tokenActive: _a, tokenError: _b, accountId: _c, accountName: _d, accounts: _e, detectedPlan: _f, writeScopes: _g, readScopes: _h, ...rest } = whole;
+    expect(local).toMatchObject(rest);
   });
 
   it('says so when the token cannot read its own permissions', async () => {

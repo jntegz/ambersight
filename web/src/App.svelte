@@ -25,7 +25,8 @@
   import { forgetFleetData, SIGN_OUT_PENDING } from './lib/browserData';
   import { httpUrl } from './lib/links';
   import { clearOfflineCopies } from './lib/offline';
-  import { parseHash, safeDecode, type Route } from './lib/route';
+  import { loadPrefs } from './lib/prefs';
+  import { parseHash, rangeParam, safeDecode, type Route } from './lib/route';
   import { currentTheme, setTheme, type Theme } from './lib/theme';
 
   type View = 'loading' | 'login' | 'link' | 'ready' | 'error';
@@ -182,9 +183,11 @@
 
   async function readOverview() {
     const mine = session;
+    const asked = selected;
     try {
-      const overview = await api.overview(selected ?? undefined);
-      if (mine !== session) return;
+      const overview = await api.overview(asked ?? undefined);
+      // The session ended meanwhile, or another account was picked: that one's answer is on its way.
+      if (mine !== session || asked !== selected) return;
       data = overview;
       if (overview.account && overview.account.id !== selected) remember(overview.account.id);
       view = 'ready';
@@ -192,7 +195,7 @@
       loginMessage = '';
       if (!config && overview.setupDone !== false) api.config().then((c) => { if (mine === session) config = c; }, () => {});
     } catch (e) {
-      if (mine !== session) return; // the session ended meanwhile: the sign-in page stays
+      if (mine !== session || asked !== selected) return; // a sign-in page or another account stays as it is
       if (e instanceof ApiError && e.code === UNKNOWN_ACCOUNT) return; // the reload above takes over
       if (e instanceof ApiError && e.status === 401) signedOut();
       else {
@@ -227,25 +230,27 @@
     }
   }
 
-  async function acknowledge(id: string) {
-    await api.acknowledge(id);
-    await load();
+  /**
+   * A change to findings: refreshes the overview, or says in the banner that it did not go through.
+   * True when it did, so that a page refreshes itself only then.
+   */
+  async function changed(request: Promise<unknown>): Promise<boolean> {
+    const mine = session;
+    try {
+      await request;
+    } catch (e) {
+      if (mine !== session) return false;
+      if (e instanceof ApiError && e.status === 401) signedOut();
+      else notice = { text: `The finding was not changed: ${(e as Error).message}`, tone: 'warn' };
+      return false;
+    }
+    void load();
+    return true;
   }
-
-  async function snooze(id: string, days: 7 | 30 | 90) {
-    await api.snooze(id, days);
-    await load();
-  }
-
-  async function restore(id: string) {
-    await api.restore(id);
-    await load();
-  }
-
-  async function bulk(ids: string[], action: 'acknowledge' | 'snooze', days?: 7 | 30 | 90) {
-    await api.bulk(ids, action, days);
-    await load();
-  }
+  const acknowledge = (id: string) => changed(api.acknowledge(id));
+  const snooze = (id: string, days: 7 | 30 | 90) => changed(api.snooze(id, days));
+  const restore = (id: string) => changed(api.restore(id));
+  const bulk = (ids: string[], action: 'acknowledge' | 'snooze', days?: 7 | 30 | 90) => changed(api.bulk(ids, action, days));
 
   /** Switch one check off. Its findings disappear now and resolve on the next scan. */
   async function mute(check: string) {
@@ -390,11 +395,36 @@
     }
   }
 
+  /**
+   * Asks for what the first page shows while the session is still being checked, instead of one after
+   * the other. A remembered account means someone was signed in here. Only a head start: the steps
+   * below stay as they are and find the answers on the way, and without a session all get a 401.
+   */
+  function headStart() {
+    if (!selected || linkToken || signOutPending || !navigator.onLine) return;
+    const account = selected;
+    api.overview.prime(account);
+    api.config.prime();
+    if (route === 'worker' && routeArg) api.worker.prime(routeArg, rangeParam(routeParams, '7d'), account);
+    else if (route === 'analytics') api.analytics.prime(rangeParam(routeParams, '30d'), account);
+    else if (route === 'settings') {
+      api.setupLocal.prime();
+      api.setup.prime();
+    } else if (route === 'resources') api.resources.prime(account);
+    else if (route === 'packages') api.packages.prime(account);
+    else if (route === 'timeline') {
+      const { days } = loadPrefs('ambersight-timeline', { days: 14 });
+      api.timeline.prime([7, 14, 30].includes(days) ? days : 14, account);
+    }
+  }
+
   let offline = $state(typeof navigator !== 'undefined' && navigator.onLine === false);
   let turnstileSiteKey = $state<string | null>(null);
   let signInWays = $state({ passkeys: false, link: false });
   onMount(async () => {
-    const s = await api.session().catch(() => null);
+    const checking = api.session();
+    headStart();
+    const s = await checking.catch(() => null);
     applySession(s);
     if (linkToken) {
       view = 'link';
@@ -570,12 +600,12 @@
     {:else if route === 'worker' && routeArg}
       {#key `${routeArg}|${selected}`}
         <Worker name={routeArg} params={routeParams} account={selected} onUnauthorized={() => signedOut()}
-          onAcknowledge={(id) => api.acknowledge(id).then(() => load())} onSnooze={(id, d) => api.snooze(id, d).then(() => load())} onRestore={(id) => restore(id)} />
+          onAcknowledge={acknowledge} onSnooze={snooze} onRestore={restore} />
       {/key}
     {:else if route === 'analytics'}
       <Analytics params={routeParams} account={selected} {query} onUnauthorized={() => signedOut()} />
     {:else if route === 'findings'}
-      <Findings params={routeParams} account={selected} {query} onUnauthorized={() => signedOut()} onChanged={load} />
+      <Findings params={routeParams} account={selected} {query} onUnauthorized={() => signedOut()} onChange={changed} />
     {:else if route === 'timeline'}
       <Timeline groups={data.groups ?? []} {query} account={selected} onUnauthorized={() => signedOut()} />
     {:else if route === 'resources'}

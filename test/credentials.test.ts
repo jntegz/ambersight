@@ -237,7 +237,7 @@ describe('a failed read of the watched accounts', () => {
       get(target, prop) {
         if (prop === 'prepare') {
           return (q: string) => {
-            if (/FROM accounts/i.test(q)) throw new Error('D1_ERROR: overloaded');
+            if (/(FROM|JOIN) accounts/i.test(q)) throw new Error('D1_ERROR: overloaded');
             return target.prepare(q);
           };
         }

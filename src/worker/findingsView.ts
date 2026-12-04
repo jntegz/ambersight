@@ -24,14 +24,14 @@ async function scopeFilter(db: D1Database, account: string, config: Config): Pro
 }
 
 /** Findings of one account with the given status, most serious and newest first. Out-of-scope Workers are left out. */
-export async function buildFindingsList(db: D1Database, account: string, status: 'open' | 'acknowledged' | 'snoozed' | 'resolved', config: Config): Promise<FindingListItem[]> {
+export async function buildFindingsList(db: D1Database, account: string, status: 'open' | 'acknowledged' | 'snoozed' | 'resolved', config: Config, worker: string | null = null): Promise<FindingListItem[]> {
   const [{ results }, visible] = await Promise.all([
     db
       .prepare(
-        `SELECT * FROM findings WHERE account = ?1 AND status = ?2
+        `SELECT * FROM findings WHERE account = ?1 AND status = ?2 AND (?4 IS NULL OR script = ?4)
          ORDER BY ${status === 'resolved' ? 'last_seen DESC' : 'first_seen DESC'} LIMIT ?3`,
       )
-      .bind(account, status, status === 'resolved' ? RESOLVED_LIMIT : 2000)
+      .bind(account, status, status === 'resolved' ? RESOLVED_LIMIT : 2000, worker)
       .all<Row>(),
     scopeFilter(db, account, config),
   ]);

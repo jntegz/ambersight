@@ -31,8 +31,8 @@ export const TOKEN_TEMPLATE_URL =
 
 /**
  * Every permission Ambersight has a use for, by the name Cloudflare reports. Three are not in the link
- * because the features that use them are optional: Access (the Access coverage check, off by
- * default), Notifications (it has no key for the link) and Workers CI (the repository a Worker is
+ * because the features that use them are optional: Access (which Workers are behind it; not
+ * everyone uses it), Notifications (it has no key for the link) and Workers CI (the repository a Worker is
  * built from, for the Packages check; no documented key). A name not listed here is unexpected,
  * whatever it is called: this is a list of what is allowed, not a guess at what looks dangerous.
  */

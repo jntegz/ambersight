@@ -2,8 +2,10 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { DB_REGIONS, FAR_MS } from '../../../src/shared/dbRegion';
   import { TOKEN_TEMPLATE_URL } from '../../../src/shared/token';
   import type { SetupStatus } from '../../../src/shared/types';
+  import CopyButton from '../components/CopyButton.svelte';
   import Icon from '../components/Icon.svelte';
   import Logo from '../components/Logo.svelte';
   import NotifyChannels from '../components/settings/NotifyChannels.svelte';
@@ -193,6 +195,44 @@
               </li>
             {/if}
           {/if}
+          {#if status.database}
+            {@const db = status.database}
+            {@const to = db.suggested}
+            <li class={db.far ? 'warn' : 'ok'}>
+              <Icon name={db.far ? 'warning' : 'healthy'} size={20} />
+              <div>
+                <p class="c-title">{db.far ? 'Your database is far from you' : db.ms < FAR_MS ? 'Your database is close to you' : 'Where your database runs'}</p>
+                {#if db.far && to}
+                  <p class="muted">It runs in <strong>{DB_REGIONS[db.region]}</strong>, and a trip there and back takes about {db.ms} ms. Every page waits for one to three of them. <strong>{DB_REGIONS[to]}</strong> should be closer.{#if !status.setupDone}{' '}A database cannot be moved later without copying its data, but yours is still empty, so now is the time.{/if} You can also continue and leave it as it is.</p>
+                  {#if status.setupDone}
+                    <p class="muted next-step">See <a href="https://github.com/jntegz/ambersight/blob/main/docs/configuration.md#where-the-database-runs" target="_blank" rel="noopener noreferrer">how to move it with its data</a>.</p>
+                  {:else}
+                    {@const name = `ambersight-${to.toLowerCase()}`}
+                    {@const command = `npx wrangler d1 create ${name} --location=${to.toLowerCase()} --binding=DB`}
+                    <details class="move">
+                      <summary>How to use a database in {DB_REGIONS[to]}</summary>
+                      <p class="c-title">Installed with the Deploy button</p>
+                      <ol>
+                        <li>In the Cloudflare dashboard open <strong>D1 SQL Database</strong> and choose <strong>Create database</strong>. Name it <span class="mono">{name}</span> and set <strong>Location</strong> to {DB_REGIONS[to]}.</li>
+                        <li>In your copy of the repository, open <span class="mono">wrangler.jsonc</span>. Under <span class="mono">d1_databases</span>, set <span class="mono">database_name</span> to <span class="mono">{name}</span> and <span class="mono">database_id</span> to the new database's ID. Add that line if it is not there. Commit.</li>
+                      </ol>
+                      <p class="c-title">Installed from the terminal</p>
+                      <ol>
+                        <li>
+                          Create the database. This also writes it into <span class="mono">wrangler.jsonc</span>.
+                          <div class="cmd"><code class="mono">{command}</code><CopyButton text={() => command} title="Copy this command" /></div>
+                        </li>
+                        <li>Deploy: <span class="mono">npm run deploy</span></li>
+                      </ol>
+                      <p class="muted">When the deploy is done, reload this page and sign in again. Once this line names the new region, delete the old database.</p>
+                    </details>
+                  {/if}
+                {:else}
+                  <p class="muted">{DB_REGIONS[db.region]}, about {db.ms} ms there and back.{#if db.ms >= FAR_MS && db.region === to}{' '}No other region should be closer to you.{/if}</p>
+                {/if}
+              </div>
+            </li>
+          {/if}
         </ul>
       {/if}
 
@@ -285,7 +325,7 @@
   .current .dot { border-color: var(--accent); color: var(--accent-text); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 14%, transparent); }
   .done .dot { border-color: var(--button); background: var(--button); color: var(--button-text); }
 
-  .panel { padding: 32px; display: grid; gap: 18px; }
+  .panel { padding: 32px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
   @media (prefers-reduced-motion: no-preference) { .panel { animation: rise 420ms cubic-bezier(0.2, 0.8, 0.2, 1); } }
   @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
   .eyebrow { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
@@ -312,6 +352,17 @@
   .token-link:hover { background: var(--button-hover); color: var(--button-text); }
   .next-step { margin-top: 8px; font-size: 13px; line-height: 18px; }
   .next-step .mono { font-size: 12px; color: var(--ink); }
+  /* The command scrolls inside its box instead of widening the page. */
+  .checks li > div { min-width: 0; }
+  .move { margin-top: 10px; font-size: 13px; line-height: 19px; }
+  .move summary { cursor: pointer; width: fit-content; color: var(--accent-text); font-weight: 500; }
+  .move .c-title { margin-top: 12px; font-size: 13px; }
+  .move ol { margin: 6px 0 0; padding-left: 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .move ol li { display: list-item; min-width: 0; padding: 0; border: 0; background: none; font-size: 13px; line-height: 19px; }
+  .move .mono { font-size: 12px; overflow-wrap: anywhere; }
+  .move > .muted { margin-top: 12px; }
+  .cmd { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-width: 0; }
+  .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; padding: 6px 10px; border-radius: 6px; background: var(--line); user-select: all; }
   .confirm { display: inline-flex; align-items: center; gap: 8px; margin-top: 10px; font-weight: 500; cursor: pointer; }
   .confirm input { width: 16px; height: 16px; margin: 0; accent-color: var(--button); }
 

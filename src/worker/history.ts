@@ -35,6 +35,21 @@ export function rollupDays(now: Date, lastRolled: string | undefined): string[] 
   return days;
 }
 
+/** Folds hourly quota usage into daily totals, from one midnight to another. */
+export function quotaRollup(db: D1Database, account: string, from: string, to: string): D1PreparedStatement {
+  // The busiest hour of each metric and day comes along, for "usually peaks at 14:00 UTC".
+  return db.prepare(
+    `INSERT INTO quota_daily (account, metric, day, value, peak_hour, peak_value)
+     SELECT ?1, metric, day, total, hour, value FROM (
+       SELECT metric, substr(hour, 1, 10) AS day, hour, value,
+         SUM(value) OVER (PARTITION BY metric, substr(hour, 1, 10)) AS total,
+         ROW_NUMBER() OVER (PARTITION BY metric, substr(hour, 1, 10) ORDER BY value DESC, hour) AS n
+       FROM quota_hourly WHERE account = ?1 AND hour >= ?2 AND hour < ?3
+     ) WHERE n = 1
+     ON CONFLICT(account, metric, day) DO UPDATE SET value = excluded.value, peak_hour = excluded.peak_hour, peak_value = excluded.peak_value`,
+  ).bind(account, from, to);
+}
+
 /** Statements that fold the given days of hourly rows into the daily tables (upserts, so a rerun is harmless). */
 export function rollupStatements(db: D1Database, account: string, days: string[]): D1PreparedStatement[] {
   if (!days.length) return [];
@@ -64,17 +79,7 @@ export function rollupStatements(db: D1Database, account: string, days: string[]
        ON CONFLICT(account, kind, resource, day) DO UPDATE SET ops = excluded.ops, rows_read = excluded.rows_read, rows_written = excluded.rows_written,
          reads = excluded.reads, writes = excluded.writes, deletes = excluded.deletes, lists = excluded.lists, peak_ops = excluded.peak_ops`,
     ).bind(account, from, to),
-    // The busiest hour of each metric and day comes along, for "usually peaks at 14:00 UTC".
-    db.prepare(
-      `INSERT INTO quota_daily (account, metric, day, value, peak_hour, peak_value)
-       SELECT ?1, metric, day, total, hour, value FROM (
-         SELECT metric, substr(hour, 1, 10) AS day, hour, value,
-           SUM(value) OVER (PARTITION BY metric, substr(hour, 1, 10)) AS total,
-           ROW_NUMBER() OVER (PARTITION BY metric, substr(hour, 1, 10) ORDER BY value DESC, hour) AS n
-         FROM quota_hourly WHERE account = ?1 AND hour >= ?2 AND hour < ?3
-       ) WHERE n = 1
-       ON CONFLICT(account, metric, day) DO UPDATE SET value = excluded.value, peak_hour = excluded.peak_hour, peak_value = excluded.peak_value`,
-    ).bind(account, from, to),
+    quotaRollup(db, account, from, to),
     db.prepare(
       `INSERT INTO cron_daily (account, script, day, runs, failures, cpu_max_ms)
        SELECT account, script, substr(hour, 1, 10), COALESCE(SUM(runs), 0), COALESCE(SUM(failures), 0), MAX(cpu_max_ms)

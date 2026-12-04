@@ -6,7 +6,8 @@ import { Hono, type Context } from 'hono';
 import { csrf } from 'hono/csrf';
 import { HTTPException } from 'hono/http-exception';
 import { ConfigError, defaultConfig, isGithubRepo, isRepoDir, isValidTimeZone, parseConfig, type Config } from '../shared/config';
-import type { BuildSourcesView, RepoLayout } from '../shared/types';
+import { databasePlace } from '../shared/dbRegion';
+import type { BuildSourcesView, RepoLayout, SetupStatus } from '../shared/types';
 import { MAX_PASSPHRASE, passphraseProblem } from '../shared/passphrase';
 import { adminEventStatements, buildAdminLog, configEvents, handleOf, type AdminEvent } from './adminLog';
 import { confirmationValid, CURSOR_REFUSED, cursorValid, personRequest, previewPersonData, removePersonData, type PersonRequest, type PersonStepKind } from './personData';
@@ -14,24 +15,28 @@ import { deliverAdminNotices, noticeAudience } from './adminNotice';
 import { attributionStep, eraseNow } from './attribution';
 import {
   attemptFailed, attemptKey, attemptSucceeded, checkPassphrase, COOKIE, credentialGeneration, ensureCredSalt, hasPasskeys, isFresh, login, logout,
-  passphraseChangeStatements, readCookie, readSession, reserveAttempt, turnstileOn, verifyTurnstile, type SessionInfo,
+  onlyForSession, passkeysQuery, passphraseChangeStatements, readCookie, readSession, readSessionWith, reserveAttempt, turnstileOn, verifyTurnstile, type SessionInfo,
 } from './auth';
 import { addPasskey, assertionOptions, confirmWithPasskey, listPasskeys, passkeySignIn, registrationOptions, removePasskey } from './passkeys';
 import { CLEAR_LINK_COOKIE, confirmLink, requestLink } from './signinLink';
 import { relyingPartyOf } from './webauthn';
 import { buildsRefused, CfClient } from './cf';
-import { claimCooldown, configFrom, getSettings, listAccounts, pinnedAccounts, recordUsage, setSettings, upsertAccount, type AccountRow } from './db';
+import {
+  ACCOUNT_COLUMNS, claimCooldown, configFrom, getSettings, listAccounts, pinnedAccounts, recordUsage, setSettings, settingsFrom, upsertAccount,
+  type AccountRow, type Preloaded, type Settings,
+} from './db';
 import type { Env, ScanMessage } from './env';
-import { metered } from './meter';
+import { metered, type Meter } from './meter';
 import { buildAnalytics, buildWorkerDetail, parseRange } from './analytics';
 import { bumpRevision } from './history';
+import { handleMcp } from './mcp';
 import { buildChangesSince, buildFindingHistory, buildFindingsList } from './findingsView';
 import { hashText } from './scan';
 import { accountChoice, authorizeToken, createToken, DEFAULT_TOKEN_DAYS, listTokens, revokeToken, settleOlderTokens, tokenMayRead, type TokenGrant } from './tokens';
 import { plainFinding, plainPackages, plainTimeline, plainWorker, tokenAccounts, tokenOverview, tokenSelfCost } from './tokenView';
 import { emailReady, operatorAddresses, sendTest, watchedAccountIds } from './notify';
 import { buildAccounts, buildOverview, buildSelfCost, buildTimeline, pickAccount } from './overview';
-import { buildPackages, layoutFor, listGithubRepos, lockfilesIn, LockfileError, REPO_NOT_ALLOWED, repoAllowed, repoAllowlist } from './packages';
+import { buildPackages, layoutFor, listGithubRepos, lockfilesIn, LockfileError, remappedStatements, REPO_NOT_ALLOWED, repoAllowed, repoAllowlist } from './packages';
 import { buildResources } from './resources';
 import { safeError } from './redact';
 import { reportHtml } from './report';
@@ -39,7 +44,10 @@ import { handleQueueMessage, scanAccount, scheduledRun } from './scheduler';
 import { setupStatus } from './setup';
 import { VERSION } from './version';
 
-type AppEnv = { Bindings: Env; Variables: { viaToken?: boolean; grant?: TokenGrant; session?: SessionInfo } };
+/** One stored view: which one, and its row in view_cache, if there is one. */
+type StoredView = { account: string; view: string; row: { etag: string; body: string } | null };
+/** `loaded`: what a signed-in GET request read together with its session. Changes read what they need themselves. */
+type AppEnv = { Bindings: Env; Variables: { viaToken?: boolean; grant?: TokenGrant; session?: SessionInfo; meter?: Meter; loaded?: Preloaded & { view: StoredView | null } } };
 
 const app = new Hono<AppEnv>();
 
@@ -56,11 +64,20 @@ export const usageBuffer = {
   reset: () => Object.assign(pendingUsage, { apiRequests: 0, rowsRead: 0, rowsWritten: 0, since: 0 }),
 };
 
+/**
+ * Reads of this app by itself, for an MCP tool call: the request object, and what the token behind the
+ * call may read. Only code in this isolate can put a request here, so nothing sent from outside can
+ * claim a grant. The call was counted and its token checked once already.
+ */
+const innerReads = new WeakMap<Request, TokenGrant>();
+
 // Security headers on every API response, and the app's own request count for the Self-cost panel.
 app.use('/api/*', async (c, next) => {
+  if (innerReads.has(c.req.raw)) return next();
   const { db, meter } = metered(c.env.DB);
   const raw = c.env.DB;
   c.env = { ...c.env, DB: db };
+  c.set('meter', meter);
   await next();
   // Only views read with an API token revalidate with an ETag; nothing else is ever stored, so the
   // browser's HTTP cache holds no dashboard data that signing out could not reach.
@@ -70,6 +87,9 @@ app.use('/api/*', async (c, next) => {
   c.header('X-Frame-Options', 'DENY');
   // Browsers ignore it over plain HTTP (wrangler dev); on a custom domain it stops SSL stripping.
   c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  // How long this request waited for D1, for the browser's network panel: where the database runs
+  // decides how fast every page is. Only for a signed-in browser.
+  if (c.get('session')) c.header('Server-Timing', `d1;dur=${meter.ms};desc="${meter.queries} round ${meter.queries === 1 ? 'trip' : 'trips'}"`);
   // The client report sets its own policy, which also forbids framing.
   if (!c.res.headers.get('Content-Security-Policy')) c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
   const now = Date.now();
@@ -86,6 +106,30 @@ app.use('/api/*', async (c, next) => {
   } catch {
     await write; // no execution context (tests)
   }
+});
+
+/**
+ * The read-only MCP server, for assistants such as Claude and Cursor. It comes before the same-origin
+ * rule below, which every client would fail, because it has nothing that rule protects: it never looks
+ * at a cookie, takes only an API token, and changes nothing. A browser page of another site is still
+ * refused, and there are no CORS headers. Tools read the GET routes below with the token's own grant.
+ */
+app.all('/api/mcp', async (c) => {
+  const origin = c.req.header('Origin');
+  if (origin !== undefined && origin !== new URL(c.req.url).origin) return c.json({ error: REFUSED_ORIGIN }, 403);
+  const grant = c.req.method === 'POST' ? await authorizeToken(c.env, c.req.header('Authorization')) : null;
+  if (c.req.method === 'POST' && !grant) {
+    return c.json({ error: 'Send a valid Ambersight API token as "Authorization: Bearer amb_...". Create one in Settings › Security.' }, 401, { 'WWW-Authenticate': 'Bearer realm="ambersight"' });
+  }
+  return handleMcp(c.req.raw, async (path) => {
+    const inner = new Request(new URL(path, c.req.url));
+    innerReads.set(inner, grant!);
+    let ctx: ExecutionContext | undefined;
+    try {
+      ctx = c.executionCtx as ExecutionContext;
+    } catch { /* no execution context (tests) */ }
+    return app.fetch(inner, c.env, ctx);
+  });
 });
 
 const REFUSED_ORIGIN = 'Request refused: it did not come from this dashboard.';
@@ -112,13 +156,14 @@ const rpOf = (c: Context<AppEnv>) => relyingPartyOf(c.req.url);
 const clientIp = (c: Context<AppEnv>) => c.req.header('CF-Connecting-IP') ?? 'unknown';
 
 app.get('/api/session', async (c) => {
-  const session = await readSession(c.env, c.req.header('Cookie') ?? null);
+  const { session, results } = await readSessionWith(c.env, c.req.header('Cookie') ?? null, () => [passkeysQuery(c.env.DB)]);
+  if (session) c.set('session', session);
   return c.json({
     authenticated: Boolean(session),
     // Public by design: the site key is meant to be shown to every visitor of the sign-in page.
     turnstileSiteKey: turnstileOn(c.env) ? c.env.TURNSTILE_SITE_KEY : null,
     // Which ways in to offer. Says that passkeys are in use, never which ones or whose.
-    signIn: { passkeys: await hasPasskeys(c.env.DB), link: emailReady(c.env) },
+    signIn: { passkeys: results[0].results.length > 0, link: emailReady(c.env) },
     ...(session ? { method: session.method, fresh: isFresh(session) } : {}),
   });
 });
@@ -179,9 +224,61 @@ app.post('/api/logout', async (c) => {
   return c.json({ ok: true });
 });
 
+/**
+ * The stored view a dashboard request is about to ask for, so that it can come along with the session.
+ * Only a guess: cachedJson uses it when its own view and account are the same, and looks it up itself
+ * otherwise. Whether the account is watched is decided later, as for any request.
+ */
+function viewWanted(c: Context<AppEnv>): { account: string; view: string } | null {
+  const page = c.req.path.replace(/^\/api\//, '');
+  if (page === 'accounts') return { account: '', view: 'accounts' };
+  const account = c.req.query('account');
+  if (!account) return null;
+  const range = c.req.query('range');
+  if (page === 'overview' || page === 'packages' || page === 'resources') return { account, view: page };
+  if (page === 'analytics') return { account, view: `analytics-${parseRange(range, '30d')}` };
+  if (page === 'timeline') return c.req.query('worker') ? null : { account, view: `timeline-${timelineDays(c.req.query('days'))}` };
+  const worker = /^workers\/([\w-]{1,200})$/.exec(page)?.[1];
+  return worker ? { account, view: `worker-${parseRange(range, '7d')}-${worker}` } : null;
+}
+
+/**
+ * The session, and for a GET everything that nearly every view starts with: the settings, the
+ * accounts and the stored view. One round trip to D1 instead of one for each.
+ */
+async function openSession(c: Context<AppEnv>): Promise<SessionInfo | null> {
+  const cookie = c.req.header('Cookie') ?? null;
+  if (c.req.method !== 'GET') return readSession(c.env, cookie);
+  const db = c.env.DB;
+  const wanted = viewWanted(c);
+  const { session, results } = await readSessionWith(c.env, cookie, (live) => (live ? [
+    db.prepare(`SELECT t.key, t.value ${onlyForSession('settings')}`).bind(live.digest, live.now),
+    db.prepare(`SELECT ${ACCOUNT_COLUMNS.map((x) => `t.${x}`).join(', ')} ${onlyForSession('accounts')} ORDER BY t.added_at, t.id`).bind(live.digest, live.now),
+    ...(wanted ? [db.prepare(`SELECT t.etag, t.body ${onlyForSession('view_cache')} AND t.account = ?3 AND t.view = ?4`).bind(live.digest, live.now, wanted.account, wanted.view)] : []),
+  ] : []));
+  if (!session) return null;
+  const [settings, accounts, stored] = results;
+  c.set('loaded', {
+    settings: settingsFrom(settings.results),
+    accounts: accounts.results as AccountRow[],
+    view: wanted && { ...wanted, row: (stored.results as { etag: string; body: string }[])[0] ?? null },
+  });
+  return session;
+}
+
+/** The settings, from what came with the session where there is one. */
+const settingsOf = async (c: Context<AppEnv>): Promise<Settings> => c.get('loaded')?.settings ?? getSettings(c.env.DB);
+
 // Everything below requires a session, or a read-only API token for the GET routes it may read.
 app.use('/api/*', async (c, next) => {
-  const session = await readSession(c.env, c.req.header('Cookie') ?? null);
+  const inner = innerReads.get(c.req.raw);
+  if (inner) {
+    if (!tokenMayRead(c.req.method, c.req.path)) return c.json({ error: 'Unknown route.' }, 404);
+    c.set('viaToken', true);
+    c.set('grant', inner);
+    return next();
+  }
+  const session = await openSession(c);
   if (session) {
     c.set('session', session);
     return next();
@@ -213,7 +310,7 @@ const noPermittedAccount = () => new HTTPException(403, { message: 'This token m
  * naming none gets the first watched account it may read.
  */
 async function resolveAccount(c: Context<AppEnv>, requested: string | undefined): Promise<AccountRow | null> {
-  const { account, accounts } = await pickAccount(c.env, requested || undefined);
+  const { account, accounts } = await pickAccount(c.env, requested || undefined, c.get('loaded'));
   const allowed = c.get('grant')?.accounts;
   const refused = allowed && account && !allowed.includes(account.id);
   if (requested && (!account || refused)) throw new HTTPException(404, { message: 'That account is not watched by this install.', cause: UNKNOWN_ACCOUNT });
@@ -263,15 +360,19 @@ function timelineDays(value: string | undefined): number {
  * never one per token. The ETag a token gets also carries its grant, so that no two grants validate
  * each other's copy. The counter moves with every account, so a token limited to some accounts gets
  * a tag made from the body it receives instead, and never sees the counter or when others change.
- * `narrow` cuts the stored body down for this request, after the cache.
+ * `narrow` cuts the stored body down for this request, after the cache. `keep` decides whether what
+ * was built may be stored at all, for a view whose name comes from the request.
  */
 /** Presence of optional bindings/secrets (never secret values), folded into cache hashes so adding one invalidates views immediately. */
 const envCacheKey = (env: Env) =>
   `${Number(Boolean(env.SCAN_QUEUE))}${Number(Boolean(env.AI))}${Number(Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET))}${Number(Boolean(env.GITHUB_TOKEN))}|${env.GITHUB_REPO_ALLOWLIST ?? ''}`;
 
-async function cachedJson(c: Context<AppEnv>, view: string, key: string, build: () => Promise<unknown>, narrow?: (body: string) => string) {
+async function cachedJson<T>(
+  c: Context<AppEnv>, view: string, key: string, build: () => Promise<T>, { narrow, keep }: { narrow?: (body: string) => string; keep?: (built: T) => boolean } = {},
+) {
   const db = c.env.DB;
-  const rev = (await db.prepare(`SELECT value FROM settings WHERE key = 'data_rev'`).first<string>('value')) ?? '0';
+  const loaded = c.get('loaded');
+  const rev = (loaded ? loaded.settings.data_rev : await db.prepare(`SELECT value FROM settings WHERE key = 'data_rev'`).first<string>('value')) ?? '0';
   const stamp = `${VERSION}.${rev}.${new Date().toISOString().slice(0, 13)}`;
   const envKey = envCacheKey(c.env);
   const etag = `W/"${stamp}.${hashText(`${view}|${key}|${envKey}`)}"`;
@@ -282,12 +383,15 @@ async function cachedJson(c: Context<AppEnv>, view: string, key: string, build: 
   const clientTag = grant ? `W/"${stamp}.${hashText(scope)}"` : etag;
   const headersFor = (tag: string): Record<string, string> => (viaToken ? { ETag: tag, 'Cache-Control': 'private, no-cache' } : { 'Cache-Control': 'no-store' });
   if (viaToken && !limited && c.req.header('If-None-Match') === clientTag) return c.body(null, 304, headersFor(clientTag));
-  const cached = await db.prepare('SELECT etag, body FROM view_cache WHERE account = ?1 AND view = ?2').bind(key, view).first<{ etag: string; body: string }>();
+  const cached = loaded?.view?.account === key && loaded.view.view === view
+    ? loaded.view.row
+    : await db.prepare('SELECT etag, body FROM view_cache WHERE account = ?1 AND view = ?2').bind(key, view).first<{ etag: string; body: string }>();
   let body = cached?.etag === etag ? cached.body : null;
   if (body === null) {
-    body = JSON.stringify(await build());
+    const built = await build();
+    body = JSON.stringify(built);
     // D1 rows are limited to 2 MB; a fleet that large is simply built on every request.
-    if (body.length < 1_500_000) {
+    if (body.length < 1_500_000 && (!keep || keep(built))) {
       const write = db.prepare(
         `INSERT INTO view_cache (account, view, etag, body) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(account, view) DO UPDATE SET etag = excluded.etag, body = excluded.body`,
@@ -329,26 +433,33 @@ function onlyAccounts(body: string, allowed: string[]): string {
 app.get('/api/overview', async (c) => {
   const account = await viewAccount(c, c.req.query('account'));
   const grant = c.get('grant');
-  if (!grant) return cachedJson(c, 'overview', account, () => buildOverview(c.env, account || undefined));
+  if (!grant) return cachedJson(c, 'overview', account, () => buildOverview(c.env, account || undefined, undefined, c.get('loaded')));
   // API tokens get their own cached copies: at most four per account, one per kind of grant.
   const view = `overview-token${grant.accounts ? '-limited' : ''}${grant.people ? '' : '-plain'}`;
   return cachedJson(c, view, account, async () => tokenOverview(await buildOverview(c.env, account || undefined), grant, configFrom(await getSettings(c.env.DB))));
 });
 app.get('/api/accounts', (c) => {
   const grant = c.get('grant');
-  if (!grant) return cachedJson(c, 'accounts', '', () => buildAccounts(c.env));
+  if (!grant) return cachedJson(c, 'accounts', '', () => buildAccounts(c.env, undefined, c.get('loaded')));
   const allowed = grant.accounts;
   return cachedJson(c, grant.people ? 'accounts-token' : 'accounts-token-plain', '', async () => tokenAccounts(await buildAccounts(c.env), grant, configFrom(await getSettings(c.env.DB))),
-    allowed ? (body) => onlyAccounts(body, allowed) : undefined);
+    { narrow: allowed ? (body) => onlyAccounts(body, allowed) : undefined });
 });
 app.get('/api/timeline', async (c) => {
   const account = await accountOf(c, c.req.query('account'));
   const days = timelineDays(c.req.query('days'));
-  return peopleView(c, `timeline-${days}`, account, () => buildTimeline(c.env, account, days), plainTimeline);
+  const name = c.req.query('worker');
+  if (name) {
+    if (name.length > 200) return c.json({ error: 'Unknown Worker.' }, 400);
+    // Not stored: the name comes from the request. Account-wide entries are left out.
+    const list = (await buildTimeline(c.env, account, days, name, c.get('loaded')?.settings)).filter((e) => e.script === name);
+    return c.json(withoutPeople(c) ? plainTimeline(list) : list);
+  }
+  return peopleView(c, `timeline-${days}`, account, () => buildTimeline(c.env, account, days, null, c.get('loaded')?.settings), plainTimeline);
 });
 app.get('/api/packages', async (c) => {
   const account = await accountOf(c, c.req.query('account'));
-  return peopleView(c, 'packages', account, async () => buildPackages(c.env.DB, account, configFrom(await getSettings(c.env.DB)), Boolean(c.env.GITHUB_TOKEN), repoAllowlist(c.env.GITHUB_REPO_ALLOWLIST)), plainPackages);
+  return peopleView(c, 'packages', account, async () => buildPackages(c.env.DB, account, configFrom(await settingsOf(c)), Boolean(c.env.GITHUB_TOKEN), repoAllowlist(c.env.GITHUB_REPO_ALLOWLIST)), plainPackages);
 });
 /**
  * Answers of routes that call Cloudflare or GitHub on every request, kept for a minute in this
@@ -389,12 +500,12 @@ app.get('/api/build-sources', async (c) => {
   if (c.get('viaToken')) return c.json({ error: 'Dashboard session required.' }, 403);
   const account = await accountOf(c, c.req.query('account'));
   const cf = new CfClient(c.env.CF_API_TOKEN, account);
-  const none = (reason: string): BuildSourcesView => ({ available: false, reason, sources: {}, unchecked: 0 });
+  const none = (reason: string): BuildSourcesView => ({ available: false, reason, sources: {}, unchecked: [] });
   try {
     const view = await upstreamCached(`build-sources|${hashText(c.env.CF_API_TOKEN)}|${account}`, async (): Promise<BuildSourcesView> => {
       const tags = new Map((await cf.listScripts()).filter((s) => s.tag).map((s) => [s.tag!, s.id]));
       const { sources, unchecked } = await cf.buildSources(tags);
-      return { available: true, sources: Object.fromEntries(sources), unchecked: unchecked.length };
+      return { available: true, sources: Object.fromEntries(sources), unchecked };
     });
     return c.json(view);
   } catch (e) {
@@ -428,13 +539,13 @@ app.get('/api/repo-layout', async (c) => {
 });
 app.get('/api/resources', async (c) => {
   const account = await accountOf(c, c.req.query('account'));
-  return cachedJson(c, 'resources', account, async () => buildResources(c.env.DB, account, configFrom(await getSettings(c.env.DB))));
+  return cachedJson(c, 'resources', account, async () => buildResources(c.env.DB, account, configFrom(await settingsOf(c))));
 });
 /** Fleet analytics: trends, cost, limits, storage growth and reliability for one range. */
 app.get('/api/analytics', async (c) => {
   const range = parseRange(c.req.query('range'), '30d');
   const account = await viewAccount(c, c.req.query('account'));
-  return cachedJson(c, `analytics-${range}`, account, () => buildAnalytics(c.env, account || undefined, range));
+  return cachedJson(c, `analytics-${range}`, account, () => buildAnalytics(c.env, account || undefined, range, undefined, c.get('loaded')));
 });
 /** Everything about one Worker over one range. Only Workers in the inventory are stored. */
 app.get('/api/workers/:name', async (c) => {
@@ -442,19 +553,19 @@ app.get('/api/workers/:name', async (c) => {
   const name = c.req.param('name');
   if (name.length > 200) return c.json({ error: 'Unknown Worker.' }, 400);
   const account = await viewAccount(c, c.req.query('account'));
-  const build = () => buildWorkerDetail(c.env, account || undefined, name, range);
+  const build = () => buildWorkerDetail(c.env, account || undefined, name, range, undefined, c.get('loaded'));
+  // For a session the answer itself says whether the Worker is in the inventory.
+  if (!c.get('viaToken')) return cachedJson(c, `worker-${range}-${name}`, account, build, { keep: (d) => d.exists });
   const known = await c.env.DB.prepare('SELECT 1 AS ok FROM workers WHERE account = ?1 AND name = ?2').bind(account, name).first('ok');
   if (known) return peopleView(c, `worker-${range}-${name}`, account, build, plainWorker);
   // A Worker that is gone keeps its history for a while. For a token, any other name answers at once,
   // without the uncached build: it would cost a dozen queries per request, and its audit-log lookup
   // by name could confirm an e-mail address or member id guessed as a "Worker name".
-  if (c.get('viaToken')) {
-    const history = await c.env.DB.prepare(
-      `SELECT 1 AS ok FROM deployments WHERE account = ?1 AND script = ?2
-       UNION ALL SELECT 1 FROM findings WHERE account = ?1 AND script = ?2 LIMIT 1`,
-    ).bind(account, name).first('ok');
-    if (!history) return c.json({ error: 'Unknown Worker.' }, 404);
-  }
+  const history = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM deployments WHERE account = ?1 AND script = ?2
+     UNION ALL SELECT 1 FROM findings WHERE account = ?1 AND script = ?2 LIMIT 1`,
+  ).bind(account, name).first('ok');
+  if (!history) return c.json({ error: 'Unknown Worker.' }, 404);
   const detail = await build();
   return c.json(withoutPeople(c) ? plainWorker(detail) : detail);
 });
@@ -646,7 +757,7 @@ app.get('/api/findings', async (c) => {
   const account = await accountOf(c, c.req.query('account'));
   const status = c.req.query('status') ?? 'open';
   if (!['open', 'acknowledged', 'snoozed', 'resolved'].includes(status)) return c.json({ error: 'Unknown status.' }, 400);
-  const list = await buildFindingsList(c.env.DB, account, status as 'open', configFrom(await getSettings(c.env.DB)));
+  const list = await buildFindingsList(c.env.DB, account, status as 'open', configFrom(await settingsOf(c)), c.req.query('worker') || null);
   return c.json(withoutPeople(c) ? list.map(plainFinding) : list);
 });
 
@@ -657,7 +768,7 @@ app.get('/api/changes', async (c) => {
   const t = Date.parse(since);
   if (!Number.isFinite(t)) return c.json({ error: 'since must be an ISO time.' }, 400);
   // At most 30 days back; older visits read as "a while ago".
-  return c.json(await buildChangesSince(c.env.DB, account, new Date(Math.max(t, Date.now() - 30 * 86_400_000)).toISOString(), configFrom(await getSettings(c.env.DB)), withoutPeople(c)));
+  return c.json(await buildChangesSince(c.env.DB, account, new Date(Math.max(t, Date.now() - 30 * 86_400_000)).toISOString(), configFrom(await settingsOf(c)), withoutPeople(c)));
 });
 
 /** One finding's history: every open, resolve, acknowledge, snooze and alert. A token reads only its own accounts' findings. */
@@ -674,9 +785,18 @@ function replacementIn(value: unknown): { current: string; next: string } | null
   return typeof r?.current === 'string' && r.current && r.current.length <= MAX_PASSPHRASE && typeof r.next === 'string' ? { current: r.current, next: r.next } : null;
 }
 
-app.get('/api/setup', async (c) =>
-  c.json(await setupStatus(c.env, { accountId: c.req.query('account') || undefined, behindAccess: behindAccess(c.req.header('Cf-Access-Jwt-Assertion')) })),
-);
+app.get('/api/setup', async (c) => {
+  const status = await setupStatus(c.env, {
+    accountId: c.req.query('account') || undefined,
+    behindAccess: behindAccess(c.req.header('Cf-Access-Jwt-Assertion')),
+    // Settings shows this part at once and asks for the whole status next to it.
+    local: c.req.query('check') === 'local',
+    known: c.get('loaded'),
+  });
+  // Last, so that the meter has timed every D1 call of this request.
+  const database = databasePlace(c.get('meter'), c.req.raw.cf as IncomingRequestCfProperties | undefined);
+  return c.json({ ...status, database } satisfies SetupStatus);
+});
 
 app.post('/api/setup/complete', async (c) => {
   const body = await c.req.json<{ timeZone?: unknown; confirmReadOnly?: unknown; accountId?: unknown; accountIds?: unknown; replacePassphrase?: unknown }>().catch(() => ({}) as Record<string, unknown>);
@@ -748,7 +868,7 @@ app.post('/api/setup/complete', async (c) => {
 
 // ---- Settings --------------------------------------------------------------
 
-app.get('/api/config', async (c) => c.json(configFrom(await getSettings(c.env.DB))));
+app.get('/api/config', async (c) => c.json(configFrom(await settingsOf(c))));
 
 app.put('/api/config', async (c) => {
   const body = await c.req.json().catch(() => null);
@@ -774,7 +894,7 @@ app.put('/api/config', async (c) => {
       ...configEvents(before, config),
       ...(demoted ? [{ action: 'config.reduced', target: `${demoted} operator ${demoted === 1 ? 'address' : 'addresses'} made a client or group recipient, so no longer getting alerts, security notices or sign-in links`, notice: true }] : []),
     ];
-    await c.env.DB.batch([setSettings(c.env.DB, { config: JSON.stringify(config) }), ...attribution.statements, bumpRevision(c.env.DB), ...(await adminLog(c, events, [before, config]))]);
+    await c.env.DB.batch([setSettings(c.env.DB, { config: JSON.stringify(config) }), ...attribution.statements, ...remappedStatements(c.env.DB, before, config), bumpRevision(c.env.DB), ...(await adminLog(c, events, [before, config]))]);
     await sendNotices(c, events);
     // Erased after the save, so a scan starting now already leaves the names out.
     if (attribution.erase) return c.json({ ...config, attributionErasure: (await eraseNow(c.env.DB)) ? 'done' : 'running' });

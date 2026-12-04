@@ -1,7 +1,9 @@
 // Estimated Workers Paid bill: month to date, a month-end forecast, and the Workers that cost most.
-// List prices from shared/limits.ts. An estimate only: billing cycles may not start on the 1st,
-// R2 operations, egress-free products and logs are not counted, and storage is billed on the
-// month's average rather than today's size.
+// List prices from shared/limits.ts. An estimate only: billing cycles may not start on the 1st.
+// Not counted: R2 operations, logs, the request units of key-value backed Durable Objects, and
+// products outside Workers. Durable Object duration and rows count when the account returns them.
+// Incoming WebSocket messages count in full although 20 are billed as one request. Storage is
+// billed on the month's average rather than today's size.
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { PRICES, unitPrice, type QuotaMetric, type StorageKind } from '../shared/limits';

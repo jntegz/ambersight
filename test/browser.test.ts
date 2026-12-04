@@ -6,6 +6,7 @@ import { findingSentence, quoted, quoteNames } from '../src/shared/findings';
 import { forgetFleetData, SIGN_OUT_PENDING, type KeyValueStore } from '../web/src/lib/browserData';
 import { csvCell, toCsv } from '../web/src/lib/csv';
 import { entryLink, httpUrl } from '../web/src/lib/links';
+import { mergeMarkers } from '../web/src/lib/markers';
 
 describe('CSV export', () => {
   it.each(['=1+1', '+1+1', '-1+1', '@SUM(A1)', '\tx', '\rx', '  =1+1', ' \t@x', '＝1+1', '=HYPERLINK("http://x")'])('neutralizes the formula in %j', (text) => {
@@ -33,6 +34,25 @@ describe('CSV export', () => {
 
   it('builds rows', () => {
     expect(toCsv([['name', 'n'], ['=x', 1], ['b', null]])).toBe("name,n\n'=x,1\nb,");
+  });
+});
+
+describe('deploy markers on a chart', () => {
+  it('draws one marker per bucket, since the chart tells them apart by it', () => {
+    const merged = mergeMarkers([
+      { index: 5, label: 'Deploy a', tone: 'muted' }, { index: 5, label: 'Deploy b', tone: 'critical' }, { index: 5, label: 'Deploy c', tone: 'muted' },
+      { index: 9, label: 'Deploy d', tone: 'muted' },
+    ]);
+    expect(merged).toEqual([
+      { index: 5, label: 'Deploy a; Deploy b; Deploy c', tone: 'critical' },
+      { index: 9, label: 'Deploy d', tone: 'muted' },
+    ]);
+  });
+
+  it('names at most three', () => {
+    const many = Array.from({ length: 5 }, (_, i) => ({ index: 0, label: `Deploy ${i}`, tone: 'muted' as const }));
+    expect(mergeMarkers(many)).toEqual([{ index: 0, label: 'Deploy 0; Deploy 1; Deploy 2; and 2 more', tone: 'muted' }]);
+    expect(mergeMarkers([])).toEqual([]);
   });
 });
 
@@ -106,6 +126,11 @@ describe('names in dashboard sentences', () => {
   it('does not touch the account-wide marker or parts of longer words', () => {
     expect(findingSentence({ script: '*', message: 'An API token was created.', evidence: {} })).toBe('An API token was created.');
     expect(quoteNames('Binding CACHE_2 and CACHE here.', { binding: 'CACHE' })).toBe('Binding CACHE_2 and "CACHE" here.');
+    // "off" is a word in this sentence, and a name when something is really called that.
+    const previews = { message: 'Preview URLs are public although workers.dev is switched off.', evidence: { previews: 'on', workersDev: 'off' } };
+    expect(findingSentence({ script: 'api', ...previews })).toBe(previews.message);
+    expect(quoteNames('Binding off is gone.', { binding: 'off', workersDev: 'off' })).toBe('Binding "off" is gone.');
+    expect(quoteNames('Public on api.example.workers.dev.', { workersDev: 'api.example.workers.dev' })).toBe('Public on "api.example.workers.dev".');
   });
 
   it('keeps longer free text when asked, flat and without inner quotes', () => {

@@ -43,9 +43,78 @@ export const signInCount = () => signIns;
 const OPEN_WITHOUT_SESSION = new Set(['/api/session', '/api/login', '/api/logout', '/api/login/passkey/options', '/api/login/passkey', '/api/login/link', '/api/login/link/confirm']);
 let sessionClosed = false;
 /** Until the next sign-in nothing else is asked for, so no late page action refills the offline copies. */
-export const closeSession = () => { sessionClosed = true; };
+export const closeSession = () => {
+  sessionClosed = true;
+  forgetViews();
+};
+
+// ---- Views in this tab. Kept in memory only, never on disk: the Worker and Timeline pages name people,
+// and the service worker leaves them out of its offline copies for the same reason.
+/** The last answer of each view, shown at once while the page asks again. */
+const seen = new Map<string, unknown>();
+const MAX_SEEN = 40;
+/** Answers asked for before the page that needs them exists (see View.prime). Each is used once. */
+const primed = new Map<string, { at: number; answer: Promise<unknown> }>();
+const PRIMED_MS = 30_000;
+/** Goes up whenever what is kept may be out of date, so an answer asked for before that is not kept. */
+let viewsAge = 0;
+function forgetViews() {
+  viewsAge++;
+  seen.clear();
+  primed.clear();
+}
+/** Test only: how many answers are kept. */
+export const keptViews = () => ({ seen: seen.size, primed: primed.size });
+
+async function ask<T>(path: string): Promise<T> {
+  const age = viewsAge;
+  const body = await call<T>(path);
+  if (age === viewsAge) {
+    seen.delete(path);
+    seen.set(path, body);
+    if (seen.size > MAX_SEEN) seen.delete(seen.keys().next().value!);
+  }
+  return body;
+}
+
+/** A GET route a page shows. */
+export interface View<A extends unknown[], T> {
+  (...args: A): Promise<T>;
+  /** What this tab last got for the same view, if nothing has changed here since. */
+  seen(...args: A): T | null;
+  /** Asks now; the next call for the same view gets this answer. A failure reaches that call. */
+  prime(...args: A): void;
+}
+const view = <T>() => <A extends unknown[]>(pathOf: (...args: A) => string): View<A, T> =>
+  Object.assign(
+    (...args: A) => {
+      const path = pathOf(...args);
+      const early = primed.get(path);
+      primed.delete(path);
+      return early && Date.now() - early.at < PRIMED_MS ? (early.answer as Promise<T>) : ask<T>(path);
+    },
+    {
+      seen: (...args: A) => (seen.get(pathOf(...args)) as T | undefined) ?? null,
+      prime: (...args: A) => {
+        const answer = ask<T>(pathOf(...args));
+        answer.catch(() => {}); // if nothing comes to ask for it
+        primed.set(pathOf(...args), { at: Date.now(), answer });
+      },
+    },
+  );
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  if (!init?.method) return send<T>(path, init);
+  // A change makes what is kept out of date, and so does an answer that left while it was under way.
+  forgetViews();
+  try {
+    return await send<T>(path, init);
+  } finally {
+    forgetViews();
+  }
+}
+
+async function send<T>(path: string, init?: RequestInit): Promise<T> {
   if (sessionClosed && !OPEN_WITHOUT_SESSION.has(path)) throw new ApiError('You are signed out.', 0);
   const startedIn = signIns;
   const res = await fetch(path, {
@@ -71,6 +140,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 const q = (account?: string) => (account ? `?account=${encodeURIComponent(account)}` : '');
+/** The same after another parameter. */
+const andAccount = (account?: string) => (account ? `&account=${encodeURIComponent(account)}` : '');
 
 export interface TokenInfo {
   id: string;
@@ -200,25 +271,27 @@ export const api = {
     const timer = setTimeout(() => stop.abort(), LOGOUT_TIMEOUT_MS);
     return call<{ ok: true }>('/api/logout', { method: 'POST', signal: stop.signal }).finally(() => clearTimeout(timer));
   },
-  overview: (account?: string) => call<Overview>(`/api/overview${q(account)}`),
+  overview: view<Overview>()((account?: string) => `/api/overview${q(account)}`),
   /** The "All accounts" view. */
   accounts: () => call<AccountSummary[]>('/api/accounts'),
   /** The full set of accounts to watch. */
   saveAccounts: (ids: string[]) => call<AccountSummary[]>('/api/accounts', { method: 'PUT', body: JSON.stringify({ ids }) }),
   scan: (account?: string) => call<ScanResult>('/api/scan', { method: 'POST', body: JSON.stringify(account ? { account } : {}) }),
-  timeline: (days: number, account?: string) => call<TimelineEntry[]>(`/api/timeline?days=${days}${account ? `&account=${encodeURIComponent(account)}` : ''}`),
-  packages: (account?: string) => call<PackagesView>(`/api/packages${q(account)}`),
+  timeline: view<TimelineEntry[]>()((days: number, account?: string) => `/api/timeline?days=${days}${andAccount(account)}`),
+  packages: view<PackagesView>()((account?: string) => `/api/packages${q(account)}`),
   githubRepos: () => call<{ repos: string[]; owner: string | null; error?: string }>('/api/github-repos'),
   /** The repository Cloudflare builds each Worker from (needs the optional Workers CI Read). */
   buildSources: (account?: string) => call<BuildSourcesView>(`/api/build-sources${q(account)}`),
   /** Which lockfile a repository holds, and whether `dir` has its own or is a workspace. */
   repoLayout: (repo: string, dir: string) => call<RepoLayout>(`/api/repo-layout?repo=${encodeURIComponent(repo)}${dir ? `&dir=${encodeURIComponent(dir)}` : ''}`),
-  resources: (account?: string) => call<ResourcesView>(`/api/resources${q(account)}`),
+  resources: view<ResourcesView>()((account?: string) => `/api/resources${q(account)}`),
   selfCost: (account?: string) => call<SelfCost>(`/api/self-cost${q(account)}`),
-  setup: (account?: string) => call<SetupStatus>(account ? `/api/setup?account=${encodeURIComponent(account)}` : '/api/setup'),
+  setup: view<SetupStatus>()((account?: string) => `/api/setup${q(account)}`),
+  /** The part of it that needs no answer from Cloudflare: the token is not checked, and only the watched accounts are listed. */
+  setupLocal: view<SetupStatus>()(() => '/api/setup?check=local'),
   completeSetup: (body: { timeZone: string; confirmReadOnly?: true; accountId?: string; accountIds?: string[]; replacePassphrase?: { current: string; next: string } }) =>
     call<{ ok: true }>('/api/setup/complete', { method: 'POST', body: JSON.stringify(body) }),
-  config: () => call<Config>('/api/config'),
+  config: view<Config>()(() => '/api/config'),
   /**
    * Recording who made changes is sent only when the person changed it in this save, so a page opened
    * earlier cannot put back an old value. `erase`: they agreed that turning it off erases the stored
@@ -245,14 +318,12 @@ export const api = {
     call<{ ok: true }>(`/api/findings/${encodeURIComponent(id)}/snooze`, { method: 'POST', body: JSON.stringify({ days }) }),
   /** Undo an acknowledge or a snooze. */
   restore: (id: string) => call<{ ok: true }>(`/api/findings/${encodeURIComponent(id)}/restore`, { method: 'POST' }),
-  findings: (status: 'open' | 'acknowledged' | 'snoozed' | 'resolved', account?: string) =>
-    call<FindingListItem[]>(`/api/findings?status=${status}${account ? `&account=${encodeURIComponent(account)}` : ''}`),
+  findings: view<FindingListItem[]>()((status: 'open' | 'acknowledged' | 'snoozed' | 'resolved', account?: string) => `/api/findings?status=${status}${andAccount(account)}`),
   changes: (since: string, account?: string) =>
-    call<SinceView>(`/api/changes?since=${encodeURIComponent(since)}${account ? `&account=${encodeURIComponent(account)}` : ''}`),
+    call<SinceView>(`/api/changes?since=${encodeURIComponent(since)}${andAccount(account)}`),
   history: (id: string) => call<FindingEvent[]>(`/api/findings/${encodeURIComponent(id)}/history`),
-  analytics: (range: Range, account?: string) => call<AnalyticsView>(`/api/analytics?range=${range}${account ? `&account=${encodeURIComponent(account)}` : ''}`),
-  worker: (name: string, range: Range, account?: string) =>
-    call<WorkerDetail>(`/api/workers/${encodeURIComponent(name)}?range=${range}${account ? `&account=${encodeURIComponent(account)}` : ''}`),
+  analytics: view<AnalyticsView>()((range: Range, account?: string) => `/api/analytics?range=${range}${andAccount(account)}`),
+  worker: view<WorkerDetail>()((name: string, range: Range, account?: string) => `/api/workers/${encodeURIComponent(name)}?range=${range}${andAccount(account)}`),
   /** A whole group at once. */
   bulk: (ids: string[], action: 'acknowledge' | 'snooze' | 'restore', days?: 7 | 30 | 90) =>
     call<{ ok: true; changed: number }>('/api/findings/bulk', { method: 'POST', body: JSON.stringify({ ids, action, days }) }),

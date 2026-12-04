@@ -16,11 +16,17 @@
   let view = $state<ResourcesView | null>(null);
   let error = $state('');
 
+  // Only the latest request may set the page: a slow answer for an account left meanwhile is dropped.
+  let seq = 0;
   async function load(acct: string | null) {
+    const mine = ++seq;
     error = '';
+    view = api.resources.seen(acct ?? undefined);
     try {
-      view = await api.resources(acct ?? undefined);
+      const v = await api.resources(acct ?? undefined);
+      if (mine === seq) view = v;
     } catch (e) {
+      if (mine !== seq) return;
       if ((e as { status?: number }).status === 401) onUnauthorized();
       else error = (e as Error).message;
     }

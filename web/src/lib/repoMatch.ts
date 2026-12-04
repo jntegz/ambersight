@@ -32,9 +32,24 @@ export function guessRepoByName(worker: string, repos: string[]): string {
   );
 }
 
+/**
+ * The name GITHUB_TOKEN can probably read a repository under. Cloudflare keeps the owner's name from
+ * when the Worker was connected, so after an owner is renamed it reports one that only redirects. The
+ * one readable repository of the same name is then taken for it; with none, or several, nothing changes.
+ * It is a guess: `repos` is not always every repository there is, and two owners can each have one of
+ * that name. Whoever uses it says what Cloudflare reported.
+ */
+export function readableName(repo: string, repos: string[]): string {
+  if (!repo || repos.some((r) => r.toLowerCase() === repo.toLowerCase())) return repo;
+  const same = repos.filter((r) => repoName(r) === repoName(repo));
+  return same.length === 1 ? same[0] : repo;
+}
+
 export type Suggestion =
   /** The repository Cloudflare builds the Worker from. */
   | { from: 'cloudflare'; repo: string; rootDir: string }
+  /** One of the same name, for a repository Cloudflare reports as `reported`, which cannot be read. To be checked by a person. */
+  | { from: 'renamed'; repo: string; rootDir: string; reported: string }
   /** A repository with the Worker's name. To be checked by a person. */
   | { from: 'name'; repo: string };
 
@@ -43,7 +58,11 @@ export type Suggestion =
  * another provider gets no suggestion: a GitHub repository of the same name is not its source.
  */
 export function suggestFor(worker: string, source: BuildSource | undefined, repos: string[]): Suggestion | null {
-  if (source) return source.provider === 'github' && source.repo ? { from: 'cloudflare', repo: source.repo, rootDir: source.rootDir } : null;
+  if (source) {
+    if (source.provider !== 'github' || !source.repo) return null;
+    const repo = readableName(source.repo, repos);
+    return repo === source.repo ? { from: 'cloudflare', repo, rootDir: source.rootDir } : { from: 'renamed', repo, rootDir: source.rootDir, reported: source.repo };
+  }
   const repo = guessRepoByName(worker, repos);
   return repo ? { from: 'name', repo } : null;
 }
@@ -51,17 +70,35 @@ export function suggestFor(worker: string, source: BuildSource | undefined, repo
 export interface MappingProblem {
   /** `repo`: mapped to another repository. `folder`: the right repository, but not the build's folder. */
   kind: 'repo' | 'folder';
-  source: BuildSource;
+  /** `reported` is Cloudflare's name for the repository, when `repo` is another one of the same name (see readableName). */
+  source: BuildSource & { reported?: string };
 }
 
-/** How a saved mapping differs from the repository Cloudflare builds the Worker from, or null. Changes nothing. */
-export function mappingProblem(saved: PackageRepo, source: BuildSource | undefined): MappingProblem | null {
-  if (!source || source.provider !== 'github' || !source.repo) return null;
-  if (saved.repo.trim().toLowerCase() !== source.repo.toLowerCase()) return { kind: 'repo', source };
+/**
+ * How a saved mapping differs from the repository Cloudflare builds the Worker from, or null. Changes
+ * nothing. `repos` is what GITHUB_TOKEN can read, to recognise a repository whose owner was renamed.
+ */
+export function mappingProblem(saved: PackageRepo, reported: BuildSource | undefined, repos: string[] = []): MappingProblem | null {
+  if (!reported || reported.provider !== 'github' || !reported.repo) return null;
+  const mapped = saved.repo.trim().toLowerCase();
+  // Cloudflare's own name is right, also when the list of readable repositories leaves it out.
+  const repo = mapped === reported.repo.toLowerCase() ? reported.repo : readableName(reported.repo, repos);
+  const source = { ...reported, repo, ...(repo === reported.repo ? {} : { reported: reported.repo }) };
+  if (mapped !== repo.toLowerCase()) return { kind: 'repo', source };
   if (!source.rootDir) return null;
   // The build folder is either the lockfile's folder, a workspace of it, or the two joined.
   const reads = [saved.dir, saved.workspace, [saved.dir, saved.workspace].filter(Boolean).join('/')];
   return reads.includes(source.rootDir) ? null : { kind: 'folder', source };
+}
+
+/**
+ * Whether nothing ties a saved mapping to its Worker: Cloudflare reports no repository for it (it is
+ * deployed with Wrangler or another CI), the repository does not have its name, and nobody set a
+ * folder. Older versions saved such pairs from part of a name. It can still be right, so it is a hint.
+ */
+export function mappingUnconfirmed(worker: string, saved: PackageRepo, source: BuildSource | undefined): boolean {
+  const repo = saved.repo.trim();
+  return !source && Boolean(repo) && !saved.dir && !saved.workspace && !guessRepoByName(worker, [repo]);
 }
 
 /**

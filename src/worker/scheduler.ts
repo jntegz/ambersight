@@ -39,21 +39,21 @@ const HOUSEKEEPING_QUERIES = 4;
 /**
  * Accounts to scan. CF_ACCOUNT_ID (comma-separated) pins the set. Otherwise the accounts chosen
  * in the setup wizard. An install from before multi-account support with no account stored
- * yet watches the first account the token can see.
+ * yet watches the first account the token can see. `known`: every account row, already read.
  */
-export async function activeAccounts(env: Env, now = new Date(), opts: { resolve?: boolean } = {}): Promise<AccountRow[]> {
+export async function activeAccounts(env: Env, now = new Date(), opts: { resolve?: boolean; known?: AccountRow[] } = {}): Promise<AccountRow[]> {
   const db = env.DB;
   const pinned = pinnedAccounts(env.CF_ACCOUNT_ID);
   if (pinned) {
-    const known = new Map((await listAccounts(db, true)).map((a) => [a.id, a]));
+    const known = new Map((opts.known ?? (await listAccounts(db, true))).map((a) => [a.id, a]));
     const missing = pinned.filter((id) => !known.has(id));
     // A new account changes the cached overview and account list.
     if (missing.length) await db.batch([...missing.map((id) => upsertAccount(db, { id }, now)), bumpRevision(db)]);
     return pinned.map((id) => known.get(id) ?? { id, name: null, enabled: 1, detected_plan: null, added_at: now.toISOString() });
   }
-  const list = await listAccounts(db);
+  const list = opts.known ? opts.known.filter((a) => a.enabled === 1) : await listAccounts(db);
   if (list.length) return list;
-  const all = await listAccounts(db, true);
+  const all = opts.known ?? (await listAccounts(db, true));
   if (all.length || !opts.resolve) return []; // every account switched off on purpose, or a read-only view
   const id = await CfClient.resolveAccountId(env.CF_API_TOKEN);
   await upsertAccount(db, { id }, now).run();

@@ -103,4 +103,17 @@ describe('helpers', () => {
     );
     expect(rows[0]).toMatchObject({ name: 'api', has_modules: 1, workers_dev: 1, previews_enabled: 0, logs_enabled: 1, sampling_rate: 1 });
   });
+  it('does not take a static-assets-only Worker for the Service Worker syntax', () => {
+    const rows = mergeInventory(
+      [
+        { id: 'static', handlers: ['fetch'], has_modules: false, has_assets: true },
+        { id: 'legacy', handlers: ['fetch'], has_modules: false, has_assets: false },
+        { id: 'legacy-no-field', handlers: ['fetch'], has_modules: false },
+        { id: 'app', handlers: ['fetch'], has_modules: true, has_assets: true },
+      ],
+      [],
+      'stamp',
+    );
+    expect(rows.map((r) => [r.name, r.has_modules])).toEqual([['static', null], ['legacy', 0], ['legacy-no-field', 0], ['app', 1]]);
+  });
 });

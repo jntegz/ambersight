@@ -2,9 +2,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
   import type { Gap, PackageAdvisory, PackagesView } from '../../../src/shared/types';
+  import CopyButton from '../components/CopyButton.svelte';
   import Icon from '../components/Icon.svelte';
   import Stat from '../components/Stat.svelte';
   import { api, num, timeAgo, workerHref } from '../lib/api';
+  import { packagesText } from '../lib/copyText';
   import type { CsvCell } from '../lib/csv';
   import { download, downloadCsv } from '../lib/download';
   import { loadPrefs, savePrefs } from '../lib/prefs';
@@ -32,11 +34,17 @@
   let view = $state<PackagesView | null>(null);
   let error = $state('');
 
+  // Only the latest request may set the page: a slow answer for an account left meanwhile is dropped.
+  let seq = 0;
   async function load(acct: string | null) {
+    const mine = ++seq;
     error = '';
+    view = api.packages.seen(acct ?? undefined);
     try {
-      view = await api.packages(acct ?? undefined);
+      const v = await api.packages(acct ?? undefined);
+      if (mine === seq) view = v;
     } catch (e) {
+      if (mine !== seq) return;
       if ((e as { status?: number }).status === 401) onUnauthorized();
       else error = (e as Error).message;
     }
@@ -206,6 +214,7 @@
   </div>
   {#if view?.enabled && view.github && view.workers.length}
     <div class="head-actions">
+      <CopyButton text={() => packagesText(workers.filter((w) => w.shown.length || w.error).map((w) => ({ ...w, packages: w.shown })))} title="Copy the packages the filters show, with their status, to paste into an AI assistant or a ticket" label="Copy" ghost />
       <button type="button" class="ghost small" onclick={exportCsv}><Icon name="download" size={14} /> CSV</button>
       <button type="button" class="ghost small" onclick={exportMarkdown}><Icon name="download" size={14} /> .md</button>
     </div>

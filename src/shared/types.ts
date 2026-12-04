@@ -1,6 +1,8 @@
 // Types shared by the Worker and the Svelte UI.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import type { DatabasePlace } from './dbRegion';
+
 export type Severity = 'critical' | 'warning' | 'info';
 export type ModuleId =
   | 'budget' | 'errors' | 'runaway' | 'cron' | 'usage'
@@ -75,6 +77,8 @@ export interface CostEstimate {
   /** Ambersight started tracking this account after the month began, so the start is extrapolated. */
   partialMonth: boolean;
   pricesAsOf: string;
+  /** The account has Durable Objects, and some or all of this month's duration could not be read: the estimate is too low. */
+  doDurationMissing?: boolean;
   /** The monthly budget set for this account, if any. */
   budget?: number | null;
 }
@@ -188,6 +192,10 @@ export interface SetupStatus {
   behindAccess: boolean;
   /** GITHUB_REPO_ALLOWLIST as configured; null when the Packages check may read any mapped repository. */
   githubRepoAllowlist: string[] | null;
+  /** Why the last digest went out without its Workers AI summary, while that summary is on and the model unchanged. */
+  aiSummaryProblem: string | null;
+  /** Where the database runs, seen from this request; null when D1 does not say. Never stored. */
+  database: DatabasePlace | null;
 }
 
 /** Settings › Security: recent security-relevant changes made from the dashboard, newest first. */
@@ -250,7 +258,12 @@ export interface PackageAdvisory {
   id: string;
   severity: AdvisorySeverity;
   summary: string | null;
+  /** The lowest version that fixes it for the locked version; null when there is none or it is not known. */
   fixed: string | null;
+  /** Set while its details are still to be read: the severity and the fix are not known yet. */
+  unread?: true;
+  /** With `unread`: how often OSV.dev did not answer about it. */
+  tries?: number;
 }
 
 export interface PackageItem {
@@ -325,8 +338,8 @@ export interface BuildSourcesView {
   reason?: string;
   /** Worker name to its connected repository. A Worker without a connection is absent. */
   sources: Record<string, BuildSource>;
-  /** Workers this request did not get to, on a large account. */
-  unchecked: number;
+  /** Workers nothing is known about: this request did not get to them, or Cloudflare did not answer. */
+  unchecked: string[];
 }
 
 /** Where the lockfile of one build root lives, from the file names GitHub lists. Never stored. */
@@ -390,6 +403,8 @@ export interface AnalyticsView {
     months: { month: string; amount: number; partial: boolean }[];
     perWorker: { name: string; amount: number; perMillion: number | null }[];
     pricesAsOf: string;
+    /** As in CostEstimate: this month's amounts are too low. */
+    doDurationMissing?: boolean;
   } | null;
   /** Storage per resource: size now, growth per day and when it reaches its cap at that pace. */
   storage: {
@@ -442,7 +457,7 @@ export interface WorkerDetail {
   /** False when this install does not record who makes changes (Settings › General). */
   recordsAttribution: boolean;
   /** Before and after each deploy in the range: 24 hours either side. */
-  deployImpact: { id: string; createdOn: string; before: MetricTotals; after: MetricTotals }[];
+  deployImpact: { id: string; createdOn: string; before: MetricTotals; after: MetricTotals; /** How many of those 24 hours the stored data covers. */ hoursBefore: number; hoursAfter: number }[];
   findings: FindingListItem[];
   changes: { at: string; kind: string; detail: string | null }[];
   /** List price of this Worker's requests and CPU time in the range, before included usage. Paid only. */

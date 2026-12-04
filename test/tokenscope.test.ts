@@ -6,7 +6,8 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defaultConfig } from '../src/shared/config';
+import { defaultConfig, parseConfig } from '../src/shared/config';
+import type { PersonDataStep } from '../src/shared/personData';
 import type { SelfCost } from '../src/shared/types';
 import { login } from '../src/worker/auth';
 import { configFrom, getSettings, recordUsage, setSettings, upsertAccount } from '../src/worker/db';
@@ -172,6 +173,47 @@ function emittedEvidence() {
   }
   return { keys, unknown };
 }
+
+describe('a packages finding for a token without person-linked data', () => {
+  it('leaves out the repository it names, and keeps the folder and the packages', () => {
+    const [f] = packageFindings(
+      parseConfig({ version: 1, modules: { packages: true, packagesOsv: true }, packageRepos: { api: { repo: 'jan-novak/ui', workspace: 'apps/api' } } }), 'acc1',
+      [{ script: 'api', name: '@jan-novak/ui-kit', locked: '1.0.0', latest: '1.0.0', dev: false, source: 'registry', advisories: [{ id: 'GHSA-aaaa-1111', severity: 'high', summary: null, fixed: '1.0.1' }] }], new Map(),
+    );
+    expect(f.message).toContain('Read from "jan-novak/ui", folder "apps/api".');
+    const plain = plainFinding(f);
+    expect(plain.message).toContain('Read from the repository, folder "apps/api".');
+    // A package published under the owner's name is what the finding is about, so it stays whole.
+    expect(plain.message).toContain('@jan-novak/ui-kit@1.0.0 (GHSA-aaaa-1111, fix 1.0.1)');
+    expect(plain.evidence).not.toHaveProperty('repo');
+  });
+
+  it('leaves it out after a removal changed the evidence too', async () => {
+    const { e, session } = await install();
+    const [f] = packageFindings(
+      parseConfig({ version: 1, modules: { packages: true, packagesOsv: true }, packageRepos: { api: { repo: 'novak/ui' } } }), 'acc1',
+      [{ script: 'api', name: 'hono', locked: '3.0.0', latest: '4.0.0', dev: false, source: 'registry' }], new Map(),
+    );
+    await e.DB.prepare(`UPDATE findings SET message = ?1, evidence = ?2 WHERE id = ?3`).bind(f.message, JSON.stringify(f.evidence), findingId('acc1', 'packages')).run();
+    const step = async (path: string, body: unknown) => {
+      const res = await worker.fetch(new Request(`${ORIGIN}/api/personal-data/${path}`, {
+        method: 'POST', body: JSON.stringify(body),
+        headers: { Cookie: session, Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '1.1.1.1' },
+      }), e, ctx);
+      expect(res.status).toBe(200);
+      return (await res.json()) as PersonDataStep;
+    };
+    let at = await step('preview', { identifier: 'novak', cursor: null });
+    while (!at.done) at = await step('preview', { identifier: 'novak', cursor: at.cursor });
+    at = await step('remove', { identifier: 'novak', passphrase: PASS, confirmation: at.confirmation, cursor: null });
+    while (!at.done) at = await step('remove', { identifier: 'novak', cursor: at.cursor });
+    const row = (await e.DB.prepare('SELECT message, evidence FROM findings WHERE id = ?1').bind(findingId('acc1', 'packages')).first<{ message: string; evidence: string }>())!;
+    expect(`${row.message} ${row.evidence}`).not.toContain('novak');
+    expect(plainFinding({ ...f, message: row.message, evidence: JSON.parse(row.evidence) }).message).toMatch(/ Read from the repository\.$/);
+    // Also for a sentence the removal did not reach.
+    expect(plainFinding({ ...f, evidence: JSON.parse(row.evidence) }).message).toMatch(/ Read from the repository\.$/);
+  });
+});
 
 describe('choosing what a new token reads', () => {
   it('refuses a token with no explicit choice of accounts', async () => {

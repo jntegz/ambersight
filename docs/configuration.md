@@ -45,6 +45,47 @@ Two other settings in `wrangler.jsonc` matter for security:
 - `"workers_dev": true` serves the dashboard on `ambersight.<your-subdomain>.workers.dev`. Set it to `false` if you serve Ambersight on a custom domain behind Cloudflare Access, or `workers.dev` stays a public way around Access.
 - `"preview_urls": false` keeps Ambersight's own preview URLs off. Leave it that way.
 
+### Where the database runs
+
+D1 runs in one region and every page waits for the trip there and back, so the database should be close to the people who open the dashboard. Where your Workers and their visitors are does not matter.
+
+| Region | Location hint | Choose it if you are in |
+| --- | --- | --- |
+| Western Europe | `weur` | Western or central Europe, Africa |
+| Eastern Europe | `eeur` | Eastern Europe, the Middle East |
+| Eastern North America | `enam` | The east or middle of North America, South America |
+| Western North America | `wnam` | The west of North America |
+| Asia-Pacific | `apac` | Asia |
+| Oceania | `oc` | Australia, New Zealand |
+
+D1 does not run in South America, Africa or the Middle East; the table gives them the region to try.
+
+**Without a location**, Cloudflare places a new database near the place that asked for it. From a terminal that is your computer (or where its VPN ends). With the Deploy button or a CI build it is the build machine, which may be on another continent.
+
+**To see where yours is**, look at the first screen of the setup wizard on a new install: it names the region, times the trip and says so when another region should be closer. It compares with the rough location Cloudflare adds to your request, and stores nothing. Any time later:
+
+```sh
+npx wrangler d1 info ambersight
+```
+
+`running_in_region` is the location hint in capitals, such as `WEUR`. To see how long it takes, open the browser's developer tools on any page: **Network › Timing** shows the trips to the database and their time.
+
+**On a new install from a terminal**, create the database before the first deploy. `--binding=DB` also writes its name and ID into `wrangler.jsonc`.
+
+```sh
+npx wrangler d1 create ambersight --location=weur --binding=DB
+```
+
+**Right after the Deploy button**, while the database is still empty, switch to another one:
+
+1. In the Cloudflare dashboard open **D1 SQL Database**, choose **Create database**, give it a new name such as `ambersight-apac` (with the region you chose), and set **Location**.
+2. In your copy of the repository, set `database_name` and `database_id` under `d1_databases` in `wrangler.jsonc` to the new database's, and commit. The deploy creates the tables.
+3. Sign in again, check the region in the setup wizard, and delete the old database.
+
+A location is a hint: Cloudflare takes the nearest region it can. To keep the data in the European Union instead, use `--jurisdiction=eu` in place of `--location` (in the dashboard, **Data location › Specify jurisdiction**). That is a rule and not a hint, it can only be set when the database is created, and a location given with it is ignored.
+
+**To move an install that already has data**, create a second database under another name, copy the data with `npx wrangler d1 export` and `npx wrangler d1 execute --file`, and point `database_id` at the new one. Leave the rows of `view_cache` out of the copy: they can be longer than one SQL statement may be, and Ambersight builds them again. The export blocks the database while it runs, and what is written to the old one afterwards is not in the new one. The file holds your sessions and passphrase hash, so delete it when you are done. The copy counts as rows written, indexes included: about 100,000 for a 10 MB database, which is the Free plan's allowance for a whole day.
+
 ## Settings
 
 Every field below is in `config.json`. The Settings section that edits it is in brackets.
@@ -97,7 +138,7 @@ One install can watch every account its token can see. Choose them in the setup 
 | `modules.drift` | `true` | Bindings that disappeared, staging and production that differ, the limit on variables and secrets (64 on Free, 128 on Paid) |
 | `modules.incidents` | `false` | Active incidents from the public status page `www.cloudflarestatus.com`, on alerts and the timeline. The request carries nothing about your account. |
 | `modules.packages` | `false` | The [Packages check](checks.md#packages): direct npm dependencies of mapped Workers, locked version against the latest on npm. Needs the `GITHUB_TOKEN` secret. Contacts `api.github.com` and `registry.npmjs.org`, and is the only check that reads source code (lockfiles, and `package.json` for yarn). While it is on, **Settings › npm Packages** also reads each Worker's Workers Builds connection from Cloudflare (if the token has *Workers CI Read*) and, when you map a Worker from it, the lockfile names in two folders of that repository on GitHub. |
-| `modules.packagesOsv` | `false` | Optional security vulnerability check inside Packages. **No API key or account needed** (`api.osv.dev` is a free public database). Contacts `api.osv.dev` once a day in a batch query for public-registry packages only, raising `packages:vulnerable` findings. |
+| `modules.packagesOsv` | `false` | Optional security vulnerability check inside Packages. **No API key or account needed** (`api.osv.dev` is a free public database). Contacts `api.osv.dev` once a day in a batch query for public-registry packages only (again at the next scans while the details of some advisories are still to be read), raising `packages:vulnerable` findings. |
 | `packageRepos` | `{}` | `"<account id>:<Worker name>"` → `{ "repo": "owner/name", "lockfile": "npm", "dir": "workers/api", "workspace": "packages/api", "ref": "main" }`. `lockfile` (`npm`, `pnpm`, `yarn`, `bun`), `dir`, `workspace` and `ref` are optional. A key with only the Worker name applies in every account. Settings adds the account id for you, and with the optional *Workers CI Read* permission on `CF_API_TOKEN` it suggests the repository, folder and workspace [Cloudflare builds the Worker from](checks.md#packages). For a Worker in a monorepo with one lockfile in the repository root, `workspace` is the Worker's folder and `dir` stays empty. |
 | `mutedChecks` | `[]` | Individual checks switched off, by ID, for example `"zombies:unbound-kv"`. The IDs are in [checks.md](checks.md). |
 
@@ -181,7 +222,7 @@ Only the thresholds you list change. A few checks read only the global threshold
   "hour": 8,
   "groupRecipients": { "client-acme": ["ops@acme.example"] },
   "aiSummary": false,
-  "aiModel": "@cf/meta/llama-3.2-3b-instruct"
+  "aiModel": "@cf/ibm-granite/granite-4.0-h-micro"
 }
 ```
 

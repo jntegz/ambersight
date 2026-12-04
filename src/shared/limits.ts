@@ -9,7 +9,7 @@ export type QuotaMetric =
   | 'workers.requests' | 'workers.cpuMs'
   | 'd1.rowsRead' | 'd1.rowsWritten'
   | 'kv.read' | 'kv.write' | 'kv.delete' | 'kv.list'
-  | 'do.requests' | 'queues.ops' | 'workflows.steps' | 'ai.neurons';
+  | 'do.requests' | 'do.duration' | 'do.rowsRead' | 'do.rowsWritten' | 'queues.ops' | 'workflows.steps' | 'ai.neurons';
 
 export interface DailyQuota {
   metric: QuotaMetric;
@@ -34,6 +34,10 @@ export const FREE_DAILY: DailyQuota[] = [
   { metric: 'kv.delete', slug: 'kv-deletes', label: 'KV deletes', limit: 1_000, exceeded: 'KV deletes fail until 00:00 UTC.', docs: `${D}/kv/platform/pricing/`, verified: true },
   { metric: 'kv.list', slug: 'kv-lists', label: 'KV list requests', limit: 1_000, exceeded: 'KV list requests fail until 00:00 UTC.', docs: `${D}/kv/platform/pricing/`, verified: true },
   { metric: 'do.requests', slug: 'do-requests', label: 'Durable Object requests', limit: 100_000, exceeded: 'Durable Object requests fail until 00:00 UTC.', docs: `${D}/durable-objects/platform/pricing/`, verified: true },
+  // The limits are documented; the dataset's fields are not (see CfClient.doUsage).
+  { metric: 'do.duration', slug: 'do-duration', label: 'Durable Object duration (GB-s)', limit: 13_000, exceeded: 'Durable Objects fail until 00:00 UTC.', docs: `${D}/durable-objects/platform/pricing/`, verified: false },
+  { metric: 'do.rowsRead', slug: 'do-rows-read', label: 'Durable Object rows read', limit: 5_000_000, exceeded: 'Durable Object storage reads fail until 00:00 UTC.', docs: `${D}/durable-objects/platform/pricing/`, verified: false },
+  { metric: 'do.rowsWritten', slug: 'do-rows-written', label: 'Durable Object rows written', limit: 100_000, exceeded: 'Durable Object storage writes fail until 00:00 UTC.', docs: `${D}/durable-objects/platform/pricing/`, verified: false },
   { metric: 'queues.ops', slug: 'queue-ops', label: 'Queue operations', limit: 10_000, exceeded: 'Queue operations fail until 00:00 UTC.', docs: `${D}/queues/platform/pricing/`, verified: true },
   { metric: 'workflows.steps', slug: 'workflow-steps', label: 'Workflow steps', limit: 3_000, exceeded: 'New Workflow steps fail until 00:00 UTC.', docs: `${D}/workflows/reference/pricing/`, verified: true },
   // Same allocation on Workers Paid, where usage past it is billed.
@@ -73,7 +77,7 @@ export const LOGS = {
 
 /** Workers Paid list prices: included per month, then USD per unit. */
 export const PRICES = {
-  asOf: '2026-11-10',
+  asOf: '2026-12-03',
   base: 5,
   items: [
     { metric: 'workers.requests', label: 'Workers requests', included: 10e6, perUnit: 0.30 / 1e6 },
@@ -85,6 +89,10 @@ export const PRICES = {
     { metric: 'kv.delete', label: 'KV deletes', included: 1e6, perUnit: 5.0 / 1e6 },
     { metric: 'kv.list', label: 'KV lists', included: 1e6, perUnit: 5.0 / 1e6 },
     { metric: 'do.requests', label: 'Durable Object requests', included: 1e6, perUnit: 0.15 / 1e6 },
+    // Billed for 128 MB per object while it is active, or idle but unable to hibernate.
+    { metric: 'do.duration', label: 'Durable Object duration', included: 400_000, perUnit: 12.5 / 1e6 },
+    { metric: 'do.rowsRead', label: 'Durable Object rows read', included: 25e9, perUnit: 0.001 / 1e6 },
+    { metric: 'do.rowsWritten', label: 'Durable Object rows written', included: 50e6, perUnit: 1.0 / 1e6 },
     { metric: 'queues.ops', label: 'Queue operations', included: 1e6, perUnit: 0.40 / 1e6 },
     { metric: 'workflows.steps', label: 'Workflow steps', included: 500_000, perUnit: 0.80 / 100_000 },
     // 10,000 neurons a day are free on Paid too: about 300,000 a month.

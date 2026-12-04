@@ -4,6 +4,8 @@ Everything the dashboard shows is also available as JSON. You can feed it into G
 
 The API reads Ambersight's own D1 database. A request never calls the Cloudflare API, so it costs you nothing beyond one Worker request.
 
+AI assistants can use the same data over MCP: see [mcp.md](mcp.md).
+
 ## Tokens
 
 Create a token in **Settings › Security › Read-only API tokens**. Choose the accounts it may read, whether it may read person-linked data, and how long it lasts (30, 90 or 365 days), then confirm with one of your passkeys (or, before any passkey exists, your passphrase). The token is shown once. Copy it then.
@@ -74,10 +76,10 @@ Every route that shows one account takes `?account=<account id>`. Without it you
 | `GET /api/accounts` | One summary per watched account the token may read |
 | `GET /api/analytics?range=30d` | Trends, previous-period totals, every Worker's totals, daily quotas, cost (Workers Paid), storage growth, reliability, deploys |
 | `GET /api/workers/<name>?range=7d` | One Worker: metric series, deploys with before and after, findings, changes, configuration |
-| `GET /api/findings?status=open` | Findings by status: `open`, `acknowledged`, `snoozed` or `resolved` |
+| `GET /api/findings?status=open` | Findings by status: `open`, `acknowledged`, `snoozed` or `resolved` (the 200 most recent). `&worker=<name>` for one Worker |
 | `GET /api/findings/<id>/history` | Every event of one finding: opened, alerted, acknowledged, resolved |
 | `GET /api/changes?since=<ISO time>` | Findings opened, made worse or resolved since a time, at most 30 days back |
-| `GET /api/timeline?days=14` | Deploys, audit log, Cloudflare notifications and incidents |
+| `GET /api/timeline?days=14` | Deploys (the newest 300), audit log (150), Cloudflare notifications (100) and incidents. `&worker=<name>` for the deploys and audit entries of one Worker, without an `ETag` |
 | `GET /api/resources` | Every KV namespace, D1 database, R2 bucket and queue, with who binds it |
 | `GET /api/packages` | The Packages view (when it is on) |
 | `GET /api/self-cost` | What Ambersight itself used over the last 7 days |

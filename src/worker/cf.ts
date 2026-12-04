@@ -23,6 +23,8 @@ export class CronRunsTruncated extends Error {
 const CRON_RUNS_LIMIT = 10_000;
 
 export interface ApiWorker {
+  /** The Worker's immutable id, which Access destinations name instead of its name. */
+  id?: string;
   name: string;
   created_on?: string;
   updated_on?: string;
@@ -40,7 +42,9 @@ export interface ApiScript {
   compatibility_date?: string;
   compatibility_flags?: string[];
   handlers?: string[];
+  /** False for the Service Worker syntax, and also for a Worker that is only static assets. */
   has_modules?: boolean;
+  has_assets?: boolean;
   usage_model?: string;
   created_on?: string;
   modified_on?: string;
@@ -197,6 +201,40 @@ export interface CfAlert {
   description: string;
 }
 
+/** Hostnames and Workers that an Access application applies to. */
+export interface AccessTargets {
+  domains: string[];
+  /** Names of the Workers covered completely, and of those whose previews are. */
+  workers: string[];
+  previewWorkers: string[];
+  allWorkers: boolean;
+  allPreviews: boolean;
+}
+
+/**
+ * What one Access application protects, and what it leaves open to everyone, as stored with the
+ * inventory. One application can do both. Rows from before 1.1.6 have only `domains`.
+ */
+export interface AccessApp extends AccessTargets {
+  open: AccessTargets;
+}
+
+type AccessRule = { everyone?: unknown; group?: unknown; ip?: { ip?: string }; [other: string]: unknown };
+interface AccessPolicy { decision?: string; include?: AccessRule[]; require?: AccessRule[] }
+
+/** Also a rule group, which the answer names without its rules: it can hold Everyone. */
+const matchesAnyone = (r: AccessRule) => r.everyone !== undefined || r.group !== undefined || r.ip?.ip === '0.0.0.0/0' || r.ip?.ip === '::/0';
+
+/**
+ * True when a visitor gets through without signing in. Cloudflare looks at Bypass and Service Auth
+ * policies before Allow and Block, so one that includes everyone opens the application whatever else
+ * it has. A Bypass whose rules are not in the answer counts as open too: a doubt should raise a finding.
+ */
+export function opensToEveryone(policies: AccessPolicy[] | undefined): boolean {
+  return (policies ?? []).some((p) => (p.decision === 'bypass' && !p.include?.length)
+    || ((p.decision === 'bypass' || p.decision === 'non_identity') && Boolean(p.include?.some(matchesAnyone)) && (p.require ?? []).every(matchesAnyone)));
+}
+
 export interface InventoryItem {
   kind: 'kv' | 'd1' | 'r2' | 'queues' | 'route' | 'domain' | 'access' | 'pages' | 'cert' | 'dns';
   id: string;
@@ -206,6 +244,13 @@ export interface InventoryItem {
 }
 
 const enc = encodeURIComponent;
+
+/**
+ * Access applications per request, and requests at most. Without `per_page` a page is short. An account
+ * may have 500 (cloudflare-one/account-limits), so one request is enough unless that was raised.
+ */
+const ACCESS_PAGE = 500;
+const ACCESS_PAGES = 5;
 
 /** Cloudflare calls one Settings request may spend on Workers Builds, well inside the Free plan's 50. */
 const BUILD_SOURCE_CALLS = 30;
@@ -386,23 +431,25 @@ export class CfClient {
    * never by a scan. `tags` maps a Worker's tag to its name.
    *
    * The latest builds are asked for 20 Workers at a time. A Worker they do not show (no build in
-   * 90 days) has its triggers read instead, one call each, until `maxCalls` is spent; the rest are
-   * returned as `unchecked`. Only the provider, the repository and the root directory are kept:
-   * build commands, token names, commit authors and messages in the same answers are dropped here.
+   * 90 days) has its triggers read instead, one call each, until `maxCalls` is spent. The rest, and
+   * those Cloudflare did not answer for, are returned as `unchecked`: nothing is known about them.
+   * Only the provider, the repository and the root directory are kept: build commands, token names,
+   * commit authors and messages in the same answers are dropped here.
    */
   async buildSources(tags: Map<string, string>, maxCalls = BUILD_SOURCE_CALLS): Promise<{ sources: Map<string, BuildSource>; unchecked: string[] }> {
     const sources = new Map<string, BuildSource>();
     const connected = new Set<string>();
     let used = 0;
-    const read = async (path: string): Promise<unknown> => {
+    /** `failed`: an outage or a limit, as opposed to an answer. */
+    const read = async (path: string): Promise<{ value: unknown; failed: boolean }> => {
       used++;
       try {
-        return await this.get<unknown>(path);
+        return { value: await this.get<unknown>(path), failed: false };
       } catch (e) {
         // Refused for the whole account: say so. Anything else (an unknown tag, a Worker with no
-        // connection) is an answer about that one request only.
+        // connection) is about that one request only.
         if (buildsRefused(e)) throw e;
-        return null;
+        return { value: null, failed: !(e instanceof CfApiError) || e.status >= 500 || e.status === 429 };
       }
     };
     const keep = (value: unknown) => {
@@ -419,7 +466,7 @@ export class CfClient {
     };
     const all = [...tags.keys()];
     for (let i = 0; i < all.length && used < maxCalls; i += 20) {
-      keep(await read(`/accounts/${this.accountId}/builds/builds/latest?external_script_ids=${all.slice(i, i + 20).map(enc).join(',')}`));
+      keep((await read(`/accounts/${this.accountId}/builds/builds/latest?external_script_ids=${all.slice(i, i + 20).map(enc).join(',')}`)).value);
     }
     const unchecked: string[] = [];
     for (const [tag, name] of [...tags].sort((a, b) => a[1].localeCompare(b[1]))) {
@@ -428,8 +475,10 @@ export class CfClient {
         unchecked.push(name);
         continue;
       }
+      const { value, failed } = await read(`/accounts/${this.accountId}/builds/workers/${enc(tag)}/triggers`);
+      if (failed) unchecked.push(name);
       // Asked by tag, so every trigger in the answer belongs to this Worker, whatever it says.
-      for (const { trigger } of findTriggers(await read(`/accounts/${this.accountId}/builds/workers/${enc(tag)}/triggers`))) {
+      for (const { trigger } of findTriggers(value)) {
         const source = toBuildSource(trigger);
         if (!source) continue;
         connected.add(name);
@@ -634,25 +683,49 @@ export class CfClient {
     return { items, failed };
   }
 
-  async accessApps(): Promise<InventoryItem[]> {
-    const apps = await this.get<{ id: string; name: string; type?: string; domain?: string; self_hosted_domains?: string[]; destinations?: { uri?: string }[] }[]>(
-      `/accounts/${this.accountId}/access/apps`,
-    );
+  /**
+   * Access applications that gate traffic: to hostnames, or since August 2026 to a Worker, its
+   * previews or every Worker, which have no hostname. `names` maps a Worker's id to its name.
+   */
+  async accessApps(names: Map<string, string> = new Map()): Promise<InventoryItem[]> {
+    type App = {
+      id: string; name: string; type?: string; domain?: string; self_hosted_domains?: string[];
+      destinations?: { type?: string; uri?: string; worker_id?: string; overrides?: { path_pattern?: string; behavior?: string }[] }[]; policies?: AccessPolicy[];
+    };
+    const apps: App[] = [];
+    for (let page = 1; page <= ACCESS_PAGES; page++) {
+      const r = await this.getPaged<App[]>(`/accounts/${this.accountId}/access/apps?per_page=${ACCESS_PAGE}${page > 1 ? `&page=${page}` : ''}`);
+      apps.push(...r.result);
+      const pages = r.info?.total_pages ?? 1;
+      if (page >= pages) break;
+      // Part of the list would make protected Workers look public.
+      if (page === ACCESS_PAGES) throw new CfApiError(`${pages} pages of Access applications are more than Ambersight reads`, 0);
+    }
     // Only self-hosted applications gate traffic to a hostname; bookmarks, SaaS and launcher apps do not.
     const gating = new Set(['self_hosted', 'ssh', 'vnc', 'rdp']);
-    return apps.filter((app) => !app.type || gating.has(app.type)).map((app) => ({
-      kind: 'access',
-      id: app.id,
-      name: app.name,
-      script: null,
-      extra: {
-        domains: [
-          ...(app.domain ? [app.domain] : []),
-          ...(app.self_hosted_domains ?? []),
-          ...(app.destinations ?? []).map((d) => d.uri ?? '').filter(Boolean),
-        ],
-      },
-    }));
+    return apps.filter((app) => !app.type || gating.has(app.type)).map((app) => {
+      const dest = app.destinations ?? [];
+      type Dest = (typeof dest)[number];
+      const everyone = opensToEveryone(app.policies);
+      // A destination can also be made public on its own, next to others that stay protected.
+      const isOpen = (d: Dest) => everyone || Boolean(d.overrides?.some((o) => o.behavior === 'public' && o.path_pattern === '/*'));
+      const bare = (uri: string) => uri.replace(/^https?:\/\//, '').replace(/\/\*?$/, '').toLowerCase();
+      const openHosts = new Set(dest.filter((d) => d.uri && isOpen(d)).map((d) => bare(d.uri!)));
+      // The older fields repeat the hostnames of the destinations, without their overrides.
+      const hosts = [...new Set([app.domain, ...(app.self_hosted_domains ?? []), ...dest.map((d) => d.uri)].filter((h): h is string => Boolean(h)))];
+      const targets = (open: boolean): AccessTargets => {
+        const mine = dest.filter((d) => isOpen(d) === open);
+        const named = (type: string) => mine.filter((d) => d.type === type).map((d) => names.get(d.worker_id ?? '') ?? '').filter(Boolean);
+        return {
+          domains: hosts.filter((h) => (everyone || openHosts.has(bare(h))) === open),
+          workers: named('worker'),
+          previewWorkers: named('preview_worker'),
+          allWorkers: mine.some((d) => d.type === 'all_workers'),
+          allPreviews: mine.some((d) => d.type === 'all_preview_workers'),
+        };
+      };
+      return { kind: 'access' as const, id: app.id, name: app.name, script: null, extra: { ...targets(false), open: targets(true) } satisfies AccessApp };
+    });
   }
 
   // ---- Analytics ---------------------------------------------------------
@@ -782,6 +855,27 @@ export class CfClient {
       }
     }
     return { rows, failed, downgraded, merged };
+  }
+
+  /**
+   * Durable Object duration (GB-seconds) and, with `rows`, SQLite rows read and written, per hour.
+   * UNVERIFIED: the dataset is documented but not these fields, which follow what other projects
+   * read from it and compared with their bill. The caller tolerates failure and drops `rows` first.
+   */
+  async doUsage(since: Date, until: Date, rows = true): Promise<QuotaRow[]> {
+    const query = `query($account: string!, $since: Time!, $until: Time!) {
+      viewer { accounts(filter: { accountTag: $account }) {
+        durableObjectsPeriodicGroups(limit: 10000, filter: { datetime_geq: $since, datetime_lt: $until }) {
+          sum { duration${rows ? ' rowsRead rowsWritten' : ''} }
+          dimensions { datetimeHour }
+        }
+      } }
+    }`;
+    type R = { viewer: { accounts: { durableObjectsPeriodicGroups: { sum: { duration?: number; rowsRead?: number; rowsWritten?: number }; dimensions: { datetimeHour: string } }[] }[] } };
+    const data = await this.graphql<R>(query, this.window(since, until));
+    return (data.viewer.accounts[0]?.durableObjectsPeriodicGroups ?? []).flatMap((r) => ([
+      ['do.duration', r.sum.duration], ['do.rowsRead', r.sum.rowsRead], ['do.rowsWritten', r.sum.rowsWritten],
+    ] as const).filter(([, v]) => v).map(([metric, v]) => ({ metric, hour: r.dimensions.datetimeHour, value: v! })));
   }
 
   /** Workflow steps started per hour (workflowsAdaptiveGroups, eventType STEP_START). */

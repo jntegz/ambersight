@@ -5,7 +5,9 @@
   import CheckExplain from './CheckExplain.svelte';
   import type { Finding, FindingEvent, FindingListItem } from '../../../src/shared/types';
   import { api, timeAgo, workerHref } from '../lib/api';
+  import { findingsText } from '../lib/copyText';
   import { httpUrl } from '../lib/links';
+  import CopyButton from './CopyButton.svelte';
   import Icon, { type IconName } from './Icon.svelte';
   import SnoozeMenu from './SnoozeMenu.svelte';
 
@@ -113,6 +115,7 @@
     {#if item}
       <button type="button" aria-expanded={historyOpen} onclick={toggleHistory}><Icon name="timeline" size={16} /> History</button>
     {/if}
+    <CopyButton text={() => findingsText([finding])} title="Copy this finding as text" />
   </div>
   {#if historyOpen}
     <ol class="history" aria-label="History of this finding">

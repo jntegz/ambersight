@@ -19,7 +19,7 @@
   import { api, ApiError } from '../lib/api';
   import { auth } from '../lib/auth.svelte';
   import { clearOfflineCopies } from '../lib/offline';
-  import { mappingFrom, mappingProblem, suggestFor, type MappingProblem } from '../lib/repoMatch';
+  import { mappingFrom, mappingProblem, mappingUnconfirmed, suggestFor, type MappingProblem } from '../lib/repoMatch';
   import { setParam } from '../lib/route';
   import { fromDisplay, inputStep, rangeText, THRESHOLD_GROUPS, toDisplay, type ThresholdKey } from '../lib/thresholds';
 
@@ -43,6 +43,8 @@
   let saved = $state<Config | null>(null);
   let draft = $state<Config | null>(null);
   let status = $state<SetupStatus | null>(null);
+  /** Cloudflare has not answered yet: what the token can see and the detected plan are not known. */
+  let checking = $state(true);
   let githubRepos = $state<string[]>([]);
   let githubOwner = $state<string | null>(null);
   let githubReposError = $state('');
@@ -76,20 +78,38 @@
     }
   });
 
+  // The page does not wait for Cloudflare: what this install knows by itself comes first, and the token
+  // check fills in the rest. Coming back to Settings shows the last check while a new one runs.
   onMount(async () => {
+    const last = api.setup.seen();
+    const check = api.setup().catch(() => null);
     try {
-      const [c, s] = await Promise.all([api.config(), api.setup().catch(() => null)]);
-      // Every watched account gets an entry, so its label and plan fields have something to bind to.
-      for (const id of s?.watched ?? []) c.accounts[id] ??= {};
+      const [c, s] = await Promise.all([api.config(), last ?? api.setupLocal().catch(() => null)]);
       saved = c;
       draft = clone(c);
-      status = s;
-      watch = [...(s?.watched ?? [])];
+      if (s) showStatus(s);
+      checking = !last;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized();
       else loadError = (e as Error).message;
+      return;
     }
+    const s = await check;
+    checking = false;
+    if (s) showStatus(s);
+    else if (status && !last) status = { ...status, tokenError: 'the check did not finish. Reload the page to try again' };
   });
+
+  function showStatus(s: SetupStatus) {
+    // Accounts ticked or unticked here and not saved yet stay as they are.
+    if (!watchChanged) watch = [...s.watched];
+    status = s;
+    // Every watched account gets an entry, so its label and plan fields have something to bind to.
+    for (const id of s.watched) {
+      saved!.accounts[id] ??= {};
+      draft!.accounts[id] ??= {};
+    }
+  }
 
   function flash(text: string) {
     toast = text;
@@ -196,11 +216,7 @@
     accountsError = '';
     try {
       await api.saveAccounts(watch);
-      status = await api.setup();
-      for (const id of status.watched) {
-        saved!.accounts[id] ??= {};
-        draft!.accounts[id] ??= {};
-      }
+      showStatus(await api.setup());
       flash('Accounts saved. New accounts are scanned in turn from the next cron run.');
       onAccountsChanged?.();
     } catch (e) {
@@ -269,15 +285,18 @@
   // on. It needs the optional Workers CI Read permission; without it only names are left to go on.
   let buildSources = $state<Record<string, BuildSource>>({});
   let buildSourcesReason = $state('');
-  let buildUnchecked = $state(0);
+  /** Workers Cloudflare said nothing about, so neither a repository nor that there is none. */
+  let buildUnchecked = $state<string[]>([]);
   let buildSourcesLoaded = $state<string | null>(null);
+  let buildSourcesAnswered = $state(false);
   $effect(() => {
     const key = account ?? '';
     if (active !== 'packages' || !draft?.modules.packages || buildSourcesLoaded === key) return;
     buildSourcesLoaded = key;
     buildSources = {};
+    buildSourcesAnswered = false;
     buildSourcesReason = '';
-    buildUnchecked = 0;
+    buildUnchecked = [];
     api.buildSources(account ?? undefined).then((r) => {
       if (buildSourcesLoaded !== key) return;
       // A Worker picked before this arrived still shows the guess from its name: replace that, not something typed.
@@ -285,20 +304,21 @@
       const fromCloudflare = addPackageWorker ? suggestFor(addPackageWorker, r.sources[addPackageWorker], githubRepos) : null;
       if (addPackageWorker && r.sources[addPackageWorker] && (!addPackageRepo || addPackageRepo === guessed)) addPackageRepo = fromCloudflare?.repo ?? '';
       buildSources = r.sources;
+      buildSourcesAnswered = r.available;
       buildSourcesReason = r.available ? '' : (r.reason ?? 'Cloudflare did not answer.');
       buildUnchecked = r.unchecked;
     }, () => {});
   });
   const suggestions = $derived(unmapped.map((w) => ({ worker: w, s: suggestFor(w, buildSources[w], githubRepos) })));
-  /** Workers whose repository Cloudflare reports, and those with only a repository of the same name. */
+  /** Workers whose repository Cloudflare reports, and those with only a repository of the same name as the Worker or as that repository. */
   const confirmedMatches = $derived(suggestions.flatMap((m) => (m.s?.from === 'cloudflare' ? [{ worker: m.worker, source: m.s }] : [])));
-  const guessedMatches = $derived(suggestions.flatMap((m) => (m.s?.from === 'name' ? [{ worker: m.worker, repo: m.s.repo }] : [])));
+  const guessedMatches = $derived(suggestions.flatMap((m) => (m.s && m.s.from !== 'cloudflare' ? [{ worker: m.worker, s: m.s }] : [])));
   /** Saved mappings that point somewhere else than Cloudflare builds from. Shown, never changed. */
   const mappingProblems = $derived.by(() => {
     const out: Record<string, MappingProblem> = {};
     if (!draft) return out;
     for (const k of repoKeys) {
-      const p = mappingProblem(draft.packageRepos[k], buildSources[workerOf(k)]);
+      const p = mappingProblem(draft.packageRepos[k], buildSources[workerOf(k)], githubRepos);
       if (p) out[k] = p;
     }
     return out;
@@ -349,7 +369,7 @@
     mappingBusy = true;
     try {
       // Cloudflare's repository comes with its folder and lockfile; anything typed is saved as typed.
-      if (s?.from === 'cloudflare' && sameRepo(repo, s.repo)) await applySource(key, s);
+      if (s && s.from !== 'name' && sameRepo(repo, s.repo)) await applySource(key, s);
       else draft.packageRepos[key] = { repo };
     } finally {
       mappingBusy = false;
@@ -366,9 +386,17 @@
       mappingBusy = false;
     }
   }
-  function autoMapGuessed() {
-    if (!draft) return;
-    for (const m of guessedMatches) draft.packageRepos[repoKey(m.worker)] = { repo: m.repo };
+  async function autoMapGuessed() {
+    if (!draft || mappingBusy) return;
+    mappingBusy = true;
+    try {
+      for (const { worker, s } of guessedMatches) {
+        if (s.from === 'renamed') await applySource(repoKey(worker), s);
+        else draft.packageRepos[repoKey(worker)] = { repo: s.repo };
+      }
+    } finally {
+      mappingBusy = false;
+    }
   }
   const listText = (l: string[]) => l.join(', ');
   const splitList = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
@@ -519,6 +547,8 @@
         <div class="rows">
           {#if status?.accountPinned}
             <div class="row"><div class="row-text"><p class="hint"><span class="mono">CF_ACCOUNT_ID</span> in <span class="mono">wrangler.jsonc</span> pins the accounts. Change the list there.</p></div></div>
+          {:else if checking}
+            <div class="row"><div class="row-text"><p class="hint" role="status">Asking Cloudflare which accounts the token can see…</p></div></div>
           {:else if status && !status.tokenActive}
             <div class="row"><div class="row-text"><p class="hint">Ambersight cannot list the accounts this token can see: {status.tokenError ?? 'the token does not work'}.</p></div></div>
           {:else if status && status.accounts.length > 1}
@@ -539,7 +569,7 @@
               </div>
             {/if}
             {#if accountsError}<p class="error-text" role="alert">{accountsError}</p>{/if}
-          {:else}
+          {:else if status}
             <div class="row"><div class="row-text"><p class="hint">This token can see one account. To watch more, give the token access to them (or use one token per install).</p></div></div>
           {/if}
           {#each status?.watched ?? [] as id (id)}
@@ -699,8 +729,8 @@
                 Until then a repository is suggested only when it has the Worker's name, which can be the wrong one.
                 To fix it, add <strong>Account › Workers CI › Read</strong> to <span class="mono">CF_API_TOKEN</span> under <strong>My Profile › API Tokens</strong> in the Cloudflare dashboard. It is optional, and read only on this page.
               </p>
-            {:else if buildUnchecked}
-              <p class="hint" role="status">This account has more Workers than one request can ask Cloudflare about. {buildUnchecked} were not checked, so they get a suggestion from their name at most.</p>
+            {:else if buildUnchecked.length}
+              <p class="hint" role="status">Cloudflare did not say where {buildUnchecked.length} {buildUnchecked.length === 1 ? 'Worker is' : 'Workers are'} built from: one request cannot ask about every Worker of a large account, and a few may have had no answer. {buildUnchecked.length === 1 ? 'It gets' : 'They get'} a suggestion from {buildUnchecked.length === 1 ? 'its' : 'their'} name at most.</p>
             {/if}
             {#if problemCount}
               <p class="pkg-warn" role="status">
@@ -758,6 +788,11 @@
                       Cloudflare builds <span class="mono">{addPackageWorker}</span> from <span class="mono">{where(addSuggestion)}</span>.
                       {#if addPackageRepo && !sameRepo(addPackageRepo, addSuggestion.repo)}The repository entered here is a different one.{/if}
                     </p>
+                  {:else if addSuggestion?.from === 'renamed'}
+                    <p class="hint">
+                      Cloudflare reports <span class="mono">{addSuggestion.reported}</span>, which <span class="mono">GITHUB_TOKEN</span> did not list.
+                      <span class="mono">{addSuggestion.repo}</span> has the same name, as it would after the owner was renamed. Check that it is the same repository before you add it.
+                    </p>
                   {:else if addSource}
                     <p class="hint">Cloudflare builds <span class="mono">{addPackageWorker}</span> from a repository that is not on GitHub ({addSource.provider}). The Packages check reads GitHub only.</p>
                   {:else if addSuggestion?.from === 'name' && sameRepo(addPackageRepo, addSuggestion.repo)}
@@ -776,13 +811,13 @@
                 {/if}
                 {#if guessedMatches.length}
                   <div class="pkg-auto">
-                    <button type="button" class="ghost small" onclick={autoMapGuessed}>
+                    <button type="button" class="ghost small" disabled={mappingBusy} onclick={autoMapGuessed}>
                       Map {guessedMatches.length} {guessedMatches.length === 1 ? 'Worker' : 'Workers'} by name (a guess)
                     </button>
                     <ul class="pkg-pairs">
-                      {#each guessedMatches as m (m.worker)}<li><span class="mono">{m.worker}</span> → <span class="mono">{m.repo}</span></li>{/each}
+                      {#each guessedMatches as m (m.worker)}<li><span class="mono">{m.worker}</span> → <span class="mono">{m.s.repo}</span>{#if m.s.from === 'renamed'}{' '}(Cloudflare reports <span class="mono">{m.s.reported}</span>){/if}</li>{/each}
                     </ul>
-                    <span class="hint">A repository with the Worker's name is not always the one it is deployed from. Check each pair.</span>
+                    <span class="hint">A repository of the same name is not always the one a Worker is deployed from. Check each pair.</span>
                   </div>
                 {/if}
               </div>
@@ -857,14 +892,19 @@
                       <p class="pkg-warn pkg-row-err" role="status">
                         <Icon name="warning" size={14} />
                         <span>
-                          {#if problem.kind === 'repo'}
+                          {#if problem.kind === 'repo' && problem.source.reported}
+                            Cloudflare builds this Worker from <span class="mono">{problem.source.reported}</span>, not from this repository. <span class="mono">GITHUB_TOKEN</span> did not list that one, but it can read <span class="mono">{problem.source.repo}</span>, which is the same repository if its owner was renamed. Check that first.
+                          {:else if problem.kind === 'repo'}
                             Cloudflare builds this Worker from <span class="mono">{where(problem.source)}</span>, not from this repository.
                           {:else}
                             Cloudflare builds this Worker from the folder <span class="mono">{problem.source.rootDir}</span>, which this mapping does not read.
                           {/if}
                         </span>
-                        <button type="button" class="ghost small" disabled={mappingBusy} onclick={() => useSource(name)}>Use Cloudflare's repository</button>
+                        <button type="button" class="ghost small" disabled={mappingBusy} onclick={() => useSource(name)}>{#if problem.source.reported}Use {problem.source.repo}{:else}Use Cloudflare's repository{/if}</button>
                       </p>
+                    {/if}
+                    {#if buildSourcesAnswered && !badRepo && !buildUnchecked.includes(workerOf(name)) && mappingUnconfirmed(workerOf(name), entry, buildSources[workerOf(name)])}
+                      <p class="hint pkg-row-err">Nothing confirms that this Worker is deployed from this repository: Cloudflare reports no connection for it, and the names differ. If it comes from another one, its findings are about the wrong project.</p>
                     {/if}
                     {#if pkgNotes[name]}<p class="hint pkg-row-err" role="status">{pkgNotes[name]}</p>{/if}
                     {#if !extraOpen && hasExtra}
@@ -1039,7 +1079,7 @@
             </div>
             {#if draft.digest.aiSummary}
               <div class="row">
-                <div class="row-text"><p class="label">Workers AI model</p><p class="hint">A small text model is enough. Some models need Workers Paid.</p></div>
+                <div class="row-text"><p class="label">Workers AI model</p><p class="hint">A small text model is enough. Some models need Workers Paid.</p>{#if status?.aiSummaryProblem}<p class="hint error-text">The last digest went out without its summary. {status.aiSummaryProblem}</p>{/if}</div>
                 <input class="input" aria-label="Workers AI model" spellcheck="false" bind:value={draft.digest.aiModel} />
               </div>
             {/if}
@@ -1058,14 +1098,14 @@
       <!-- Security -->
       <section id="s-security" class="card sec" aria-labelledby="h-security">
         <h2 id="h-security">Security <span class="now">Applies right away</span></h2>
-        <div class="callout">
+        {#if status}<div class="callout">
           <Icon name="shield" size={18} />
-          {#if status?.behindAccess}
+          {#if status.behindAccess}
             <p><strong>Protected by Cloudflare Access.</strong> This visit came through Access. Other addresses of this Worker (such as workers.dev) are only protected if your Access application covers them too.</p>
           {:else}
             <p><strong>Not behind Cloudflare Access.</strong> Anyone who finds this URL can reach the sign-in page. In the Cloudflare dashboard open this Worker's <strong>Access</strong> tab and choose <strong>Protect this Worker behind Access</strong> (free for small teams, with MFA or passkeys from your identity provider). <a href="https://developers.cloudflare.com/workers/configuration/cloudflare-access/" target="_blank" rel="noopener noreferrer">How it works</a></p>
           {/if}
-        </div>
+        </div>{/if}
         <h3 class="sub-h">Passkeys</h3>
         <Passkeys />
         <h3 class="sub-h">Passphrase</h3>

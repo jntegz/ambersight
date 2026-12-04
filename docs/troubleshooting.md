@@ -125,6 +125,17 @@ Without it the Packages check works as before. Repositories are then suggested o
 
 The saved mapping points at a different repository or folder than the one Workers Builds uses, so the Packages page is probably listing another project's dependencies. This happens when a repository was picked by its name. Press **Use Cloudflare's repository** on the row, check the lockfile format and the folder or workspace under **Options**, then **Save** and **Scan now**. If the mapping is right as it is (for example the lockfile lives in another repository), leave it: Ambersight never changes a saved mapping itself.
 
+### A finding names packages the Worker does not use
+
+The Worker is mapped to the wrong repository or folder. A finding about packages ends with "Read from …": compare that with where you deploy the Worker from. A common case is a website and an app with similar names, or one repository that deploys several Workers.
+
+1. Open **Settings › npm Packages** and find the Worker.
+2. Enter the repository it is deployed from, and pick its lockfile format.
+3. For a monorepo, set the workspace under **Options**: the folder of that Worker's own `package.json`.
+4. Press **Save**, then **Scan now**. What was read from the earlier repository is dropped, and its findings resolve.
+
+Settings warns about a wrong mapping by itself only when Cloudflare builds the Worker (Workers Builds). For a Worker deployed with Wrangler it can only say that nothing confirms the mapping.
+
 ### "Update check failed: GitHub answered …"
 
 GitHub was unreachable or rate-limited. Nothing else is affected. Turn the update check off in **Settings › General** if you do not want it.
@@ -159,6 +170,10 @@ The scan finished, but sending failed. Ambersight tries again on the next scan, 
 ### "The first scan has not run yet."
 
 Press **Scan now**, or wait for the next scheduled scan (at most 15 minutes away).
+
+### Every page is slow
+
+Most of the wait is the trip to the D1 database, and that depends on where it runs. With the Deploy button it may have been created on another continent. Run `npx wrangler d1 info ambersight` and look at `running_in_region`. [Where the database runs](configuration.md#where-the-database-runs) says which region to choose and how to move there, which is easiest while the database is still empty.
 
 ### The numbers look low for the first few days
 

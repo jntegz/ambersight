@@ -19,7 +19,7 @@
   let created = $state<string | null>(null);
   let error = $state('');
   let busy = $state(false);
-  let copied = $state(false);
+  let copied = $state<'token' | 'mcp' | null>(null);
 
   const chosen = $derived(allAccounts || picked.length > 0);
   const older = $derived(tokens.some((t) => t.olderScope));
@@ -59,11 +59,13 @@
     }
   }
   const daysLeft = (iso: string) => Math.max(1, Math.ceil((Date.parse(iso) - Date.now()) / 86_400_000));
-  async function copy() {
+  const mcpUrl = `${location.origin}/api/mcp`;
+  const mcpCommand = $derived(`claude mcp add --transport http ambersight ${mcpUrl} --header "Authorization: Bearer ${created ?? 'amb_...'}"`);
+  async function copy(what: 'token' | 'mcp') {
     try {
-      await navigator.clipboard.writeText(created ?? '');
-      copied = true;
-      setTimeout(() => (copied = false), 1500);
+      await navigator.clipboard.writeText(what === 'mcp' ? mcpCommand : (created ?? ''));
+      copied = what;
+      setTimeout(() => (copied = null), 1500);
     } catch {}
   }
 </script>
@@ -76,10 +78,17 @@
     The dashboard itself always shows every account: one shared passphrase cannot tell people apart.
     See <a href="https://github.com/jntegz/ambersight/blob/main/docs/api.md" target="_blank" rel="noopener noreferrer">docs/api.md</a>.
   </p>
+  <p class="hint">
+    The same token connects an AI assistant such as Claude Code or Cursor, over MCP, at <span class="mono url">{mcpUrl}</span>. It can ask which Worker needs attention and why, and cannot change anything.
+    What it reads goes to the company that runs the assistant.
+    See <a href="https://github.com/jntegz/ambersight/blob/main/docs/mcp.md" target="_blank" rel="noopener noreferrer">docs/mcp.md</a>.
+  </p>
   {#if created}
     <div class="created" role="status">
       <p><strong>Copy this token now.</strong> It is shown only once.</p>
-      <div class="row"><code class="mono">{created}</code><button type="button" onclick={copy}>{copied ? 'Copied' : 'Copy'}</button><button type="button" class="ghost" onclick={() => (created = null)}>Done</button></div>
+      <div class="row"><code class="mono">{created}</code><button type="button" onclick={() => copy('token')}>{copied === 'token' ? 'Copied' : 'Copy'}</button><button type="button" class="ghost" onclick={() => (created = null)}>Done</button></div>
+      <p>To connect Claude Code, run this in a terminal:</p>
+      <div class="row"><code class="mono command">{mcpCommand}</code><button type="button" class="ghost" aria-label="Copy the Claude Code command" onclick={() => copy('mcp')}>{copied === 'mcp' ? 'Copied' : 'Copy'}</button></div>
     </div>
   {/if}
   {#if tokens.length}
@@ -139,7 +148,8 @@
 </div>
 
 <style>
-  .tokens { display: grid; gap: 12px; }
+  /* minmax(0, ...) lets the columns be narrower than a token, which has nowhere to break. */
+  .tokens { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .row .input { flex: 1; min-width: 180px; }
   .new { display: grid; gap: 10px; }
@@ -148,9 +158,11 @@
   .check { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; }
   .check input { margin-top: 3px; }
   .block { display: block; }
+  .url { overflow-wrap: anywhere; }
   .scope { flex-basis: 100%; font-size: 13px; }
-  .created { padding: 12px; border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); border-radius: 8px; background: var(--row-tint); display: grid; gap: 8px; font-size: 14px; }
+  .created { padding: 12px; border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); border-radius: 8px; background: var(--row-tint); display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; font-size: 14px; }
   code { flex: 1; min-width: 0; overflow-x: auto; padding: 6px 10px; border-radius: 6px; background: var(--line); font-size: 12px; user-select: all; }
+  .command { overflow-wrap: anywhere; }
   ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
   li { display: flex; align-items: center; gap: 10px; font-size: 14px; padding: 6px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
   .name { font-weight: 500; flex: 1; }

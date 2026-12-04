@@ -13,6 +13,7 @@ export interface CheckHelp {
 }
 
 const DASH = 'In the Cloudflare dashboard (dash.cloudflare.com), open Workers & Pages and click the Worker named in the finding.';
+const SEES_ACCESS = 'Ambersight sees that Access protects a Worker only if its API token has Access: Apps and Policies Read. Without it, acknowledge the finding once Access is on.';
 const OBS = 'Open its Observability tab (or Logs) to see the individual requests and the error messages they produced.';
 const RESET = 'Free plan daily limits reset at midnight UTC. Nothing you do brings the reset forward; upgrading to Workers Paid ($5 a month) lifts the limits right away.';
 
@@ -145,6 +146,16 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
   ]),
   'budget:free-daily-do-requests': daily('Durable Object requests', '100,000 Durable Object requests', 'look for the Worker bound to the Durable Object.', [
     'Look for clients that send many small messages or reconnect in a loop, and alarms that fire more often than needed.',
+  ]),
+  'budget:free-daily-do-duration': daily('Durable Object time', '13,000 GB-seconds of Durable Object duration (about 28 hours of one object being active)', 'look for the Worker bound to the Durable Object.', [
+    'An object counts for as long as it is active, or idle but unable to hibernate. With WebSockets, use the WebSocket Hibernation API (ctx.acceptWebSocket instead of ws.accept), so an idle connection costs nothing.',
+    'Look for setInterval, long fetches and alarms that set the next alarm right away: each keeps the object awake.',
+  ]),
+  'budget:free-daily-do-rows-read': daily('Durable Object storage reads', '5 million rows read from Durable Object storage', 'look for the Worker bound to the Durable Object.', [
+    'Keep values you read often in a class property instead of reading storage each time, and add an index for SQL queries that scan a whole table.',
+  ]),
+  'budget:free-daily-do-rows-written': daily('Durable Object storage writes', '100,000 rows written to Durable Object storage', 'look for the Worker bound to the Durable Object.', [
+    'Collect changes in memory and write them together. Every setAlarm() and every deleted row also counts as a row written.',
   ]),
   'budget:free-daily-queue-ops': daily('queue operations', '10,000 queue operations', 'look for the Worker that sends to or reads from the queue.', [
     'Send messages in batches (sendBatch), and check that the consumer is not failing and retrying every message.',
@@ -417,7 +428,8 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     why: 'Previews can show unfinished code, test data or admin pages to anyone who finds the URL, without your domain\'s security rules.',
     steps: [
       'Add preview_urls = false to the Worker\'s Wrangler config and deploy.',
-      'Or protect previews with Cloudflare Access: Workers & Pages › select the Worker › Settings › Domains & Routes › Preview URLs.',
+      'Or protect previews with Cloudflare Access: Workers & Pages › select the Worker › Access › Protect this Worker behind Access › Previews only.',
+      SEES_ACCESS,
     ],
   },
   'exposure:preview-urls': {
@@ -426,6 +438,7 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     steps: [
       'If you do not use previews, add preview_urls = false to the Wrangler config and deploy.',
       'To fix all Workers at once: Workers & Pages › Protect all Workers › Enable Access › Previews only.',
+      SEES_ACCESS,
     ],
   },
   'exposure:workers-dev-duplicate': {
@@ -457,7 +470,8 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     why: 'For a public website that is expected. For an internal tool (admin panel, dashboard, staging), anyone who finds the address can use it.',
     steps: [
       'If it is meant to be public, acknowledge the finding or switch the Access check off in Settings.',
-      'If it is internal, go to Zero Trust › Access › Applications › Add an application › Self-hosted, enter the Worker\'s hostname, and allow only your e-mail or team.',
+      'If it is internal, open Workers & Pages › select the Worker › Access › Protect this Worker behind Access › All traffic, and allow only your e-mail or team. That covers every address it has.',
+      'A Worker that uses WebSockets needs an Access application for its hostname instead: Zero Trust › Access controls › Applications › Self-hosted.',
     ],
   },
 
@@ -627,12 +641,13 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     ],
   },
   'packages:vulnerable': {
-    what: 'One or more locked npm packages in this Worker match known security advisories reported by OSV.dev.',
-    why: 'Known vulnerabilities can be exploited if the affected code path is reachable. Runtime dependencies carry higher risk than dev-only tools.',
+    what: 'One or more npm packages locked in the repository mapped to this Worker match known security advisories reported by OSV.dev.',
+    why: 'Known vulnerabilities can be exploited if the affected code path is reachable. The match is on name and version only: it does not show that your Worker uses the affected part. Runtime dependencies carry higher risk than dev-only tools.',
     steps: [
+      'Check that the Worker is deployed from the repository and folder the finding names. If not, correct the mapping in Settings › npm Packages: the finding is then about another project.',
       'Open the Packages page (or this Worker\'s page) to see the advisory IDs, severities and fixed versions.',
-      'Click an advisory ID to check whether the vulnerability affects how your Worker uses the package.',
-      'Update the affected package to the fixed version (or latest), test with npx wrangler dev, commit the lockfile and deploy.',
+      'Click an advisory ID to check whether it applies to how your Worker uses the package. Some apply only to one mode or option.',
+      'If it applies, update the affected package to the fixed version (or latest), test with npx wrangler dev, commit the lockfile and deploy.',
     ],
   },
 };

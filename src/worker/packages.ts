@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { groupsFor, inScope, LOCKFILE_KINDS, repoFor, type Config, type LockfileKind, type PackageRepo } from '../shared/config';
+import { quoted } from '../shared/findings';
 import type { AdvisorySeverity, Finding, Gap, PackageAdvisory, PackageItem, PackagesView, RepoLayout, WorkerPackages } from '../shared/types';
 import { finding } from './checks';
 import { allowedFetch, OPTIONAL_HOSTS } from './net';
@@ -832,26 +833,76 @@ function osvSeverity(raw: unknown): AdvisorySeverity {
   return 'unknown';
 }
 
-function fixedVersionFor(affected: unknown, pkgName: string): string | null {
-  if (!Array.isArray(affected)) return null;
-  for (const item of affected as { package?: { ecosystem?: string; name?: string }; ranges?: { events?: { fixed?: string }[] }[] }[]) {
+type Version = [number, number, number];
+const compareVersions = (a: Version, b: Version) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+
+/**
+ * The lowest version that fixes an advisory for the locked one, or null. An advisory lists a range per
+ * release line, in no fixed order, so only a range the locked version is in counts: any other could
+ * name an older version, or a major update nobody needs. A fix that is itself in another range is
+ * followed to that range's fix, and is no fix at all when that range has none.
+ */
+function fixedVersionFor(affected: unknown, pkgName: string, lockedVersion: string): string | null {
+  const locked = parts(lockedVersion);
+  if (!locked || !Array.isArray(affected)) return null;
+  const ranges: { from: Version; to: Version; fixed: string }[] = [];
+  /** Affected versions without a fix: up to and including `last`, or every later one. */
+  const unfixed: { from: Version; last: Version | null }[] = [];
+  for (const item of affected as { package?: { ecosystem?: string; name?: string }; ranges?: { events?: { introduced?: unknown; fixed?: unknown; last_affected?: unknown }[] }[] }[]) {
     if (item?.package?.ecosystem !== 'npm' || item?.package?.name !== pkgName) continue;
     for (const r of item.ranges ?? []) {
+      // OSV writes "from the first version" as "0".
+      let start: Version | null = [0, 0, 0];
+      let ended = !r.events?.length;
       for (const e of r.events ?? []) {
-        if (typeof e.fixed === 'string' && VERSION.test(e.fixed)) return e.fixed;
+        if (typeof e.introduced === 'string') {
+          start = e.introduced === '0' ? [0, 0, 0] : parts(e.introduced);
+          ended = false;
+        }
+        if (typeof e.fixed === 'string' && VERSION.test(e.fixed) && start) {
+          ranges.push({ from: start, to: parts(e.fixed)!, fixed: e.fixed });
+          ended = true;
+        }
+        const last = typeof e.last_affected === 'string' ? parts(e.last_affected) : null;
+        if (last && start) {
+          unfixed.push({ from: start, last });
+          ended = true;
+        }
       }
+      if (!ended && start) unfixed.push({ from: start, last: null });
     }
   }
-  return null;
+  // A prerelease of the fixed version comes before it, and `parts` does not tell them apart.
+  const prerelease = lockedVersion.split('+')[0].includes('-');
+  let at = locked;
+  let fixed: string | null = null;
+  for (;;) {
+    const hit = ranges.find((r) => compareVersions(r.from, at) <= 0 && (compareVersions(at, r.to) < 0 || (fixed === null && prerelease && compareVersions(at, r.to) === 0)));
+    if (!hit) return unfixed.some((u) => compareVersions(u.from, at) <= 0 && (!u.last || compareVersions(at, u.last) <= 0)) ? null : fixed;
+    at = hit.to;
+    fixed = hit.fixed;
+  }
 }
+
+/** Whether an advisory's severity and fix were read. One stored by an older version has no mark. */
+const wasRead = (a: PackageAdvisory) => !a.unread && (a.severity !== 'unknown' || a.summary !== null || a.fixed !== null);
+
+/** Failed reads of one advisory's details, after which it is asked for once a day like the rest, and not on every scan. */
+export const MAX_DETAIL_TRIES = 3;
+/** SQL: some advisory in the `advisories` JSON of `a` still has its details to be read, so it is due on this scan. */
+export const DETAILS_DUE = `(a.advisories LIKE '%"unread":true%' AND EXISTS (SELECT 1 FROM json_each(a.advisories) AS v
+  WHERE json_extract(v.value,'$.unread') = 1 AND COALESCE(json_extract(v.value,'$.tries'), 0) < ${MAX_DETAIL_TRIES}))`;
 
 /**
  * Checks public-registry (name, version) pairs against OSV.dev in one batch query, then hydrates
- * unique vulnerability IDs up to `hydrateBudget` for severity, summary and fixed version.
+ * unique vulnerability IDs up to `hydrateBudget` for severity, summary and fixed version: first those
+ * never asked for, then those that failed before, and runtime dependencies before dev-only ones. The
+ * others keep what `stored` has, or are marked `unread`, which makes the next scan ask again
+ * (see DETAILS_DUE).
  * Sends no credentials and never sends private packages (callers pass only `source === 'registry'`).
  */
 export async function fetchOsvBatch(
-  pairs: { name: string; version: string }[],
+  pairs: { name: string; version: string; dev?: boolean; stored?: PackageAdvisory[] }[],
   hydrateBudget = MAX_OSV_HYDRATE,
   onFetch?: () => void,
 ): Promise<{ name: string; version: string; advisories: PackageAdvisory[] }[]> {
@@ -874,12 +925,27 @@ export async function fetchOsvBatch(
       .filter(Boolean)
       .slice(0, 20),
   );
-  const uniqueIds = [...new Set(rawByIdx.flat())];
+  const earlier = valid.map((p) => new Map((p.stored ?? []).filter(wasRead).map((a) => [a.id, a])));
+  /** How often the details of each ID could not be read so far. It is one advisory, whichever package it came with. */
+  const tries = new Map<string, number>();
+  for (const a of valid.flatMap((p) => p.stored ?? [])) if (a.unread && a.tries) tries.set(a.id, Math.max(a.tries, tries.get(a.id) ?? 0));
+  // Lowest first: never asked for, then failed before, so that one OSV.dev cannot answer does not keep
+  // the others waiting, then read without a fix (one may be out by now), then the rest.
+  const order = new Map<string, number>();
+  rawByIdx.forEach((ids, i) => {
+    for (const id of ids) {
+      const known = earlier[i].get(id);
+      const rank = (known ? (known.fixed ? 6 : 4) : tries.has(id) ? 2 : 0) + (valid[i].dev ? 1 : 0);
+      order.set(id, Math.min(rank, order.get(id) ?? rank));
+    }
+  });
+  const uniqueIds = [...order].sort((a, b) => a[1] - b[1]).map(([id]) => id);
   const details = new Map<string, { severity: AdvisorySeverity; summary: string | null; affected?: unknown }>();
   const hydrateCap = Math.min(Math.max(0, hydrateBudget), MAX_OSV_HYDRATE);
 
   for (const id of uniqueIds.slice(0, hydrateCap)) {
     onFetch?.();
+    tries.set(id, (tries.get(id) ?? 0) + 1); // counts only where no details come back
     try {
       const r = await allowedFetch(`https://${OPTIONAL_HOSTS.osv}/v1/vulns/${encodeURIComponent(id)}`, {
         headers: { Accept: 'application/json', 'User-Agent': 'ambersight-packages' },
@@ -903,12 +969,8 @@ export async function fetchOsvBatch(
     version: p.version,
     advisories: rawByIdx[i].map((id): PackageAdvisory => {
       const d = details.get(id);
-      return {
-        id,
-        severity: d?.severity ?? 'unknown',
-        summary: d?.summary ?? null,
-        fixed: d ? fixedVersionFor(d.affected, p.name) : null,
-      };
+      if (!d) return earlier[i].get(id) ?? { id, severity: 'unknown', summary: null, fixed: null, unread: true, ...(tries.has(id) ? { tries: tries.get(id)! } : {}) };
+      return { id, severity: d.severity, summary: d.summary, fixed: fixedVersionFor(d.affected, p.name, p.version) };
     }),
   }));
 }
@@ -950,6 +1012,17 @@ export const COMPARED_ADVISORIES = `CASE WHEN p.source IS NOT 'other' THEN a.adv
 const ADV_RANK: Record<AdvisorySeverity, number> = { critical: 0, high: 1, moderate: 2, low: 3, unknown: 4 };
 
 /**
+ * Which lockfile a finding is about. A mapping can point at another project, and nothing else in the
+ * finding would show it. The branch is left out: its name can be a person's. So can the owner's, so it
+ * is in quotes, where removing a person finds it (personData.ts), and plainSentence takes it out by
+ * the form of this sentence.
+ */
+function readFrom(repo: PackageRepo): string {
+  const folder = [repo.dir, repo.workspace].filter(Boolean).join('/');
+  return `Read from ${quoted(repo.repo, 200)}${folder ? `, folder ${quoted(folder, 200)}` : ''}.`;
+}
+
+/**
  * Findings per Worker: outdated direct dependencies, known vulnerabilities (when OSV is on),
  * or a lockfile that could not be read.
  * Packages from elsewhere get no advice: a newer public package of the same name is not an update.
@@ -966,7 +1039,8 @@ export function packageFindings(config: Config, account: string, rows: PackageRo
   const byScript = new Map<string, PackageRow[]>();
   for (const r of rows) byScript.set(r.script, [...(byScript.get(r.script) ?? []), r]);
   for (const [script, list] of byScript) {
-    if (!repoFor(config, account, script) || errors.has(script) || (visible && !visible.has(script))) continue;
+    const repo = repoFor(config, account, script);
+    if (!repo || errors.has(script) || (visible && !visible.has(script))) continue;
     const compared = list.filter((r) => isCompared(r.source));
 
     // 1. Outdated versions: runtime major behind = warning; dev-only major or minor/patch = info.
@@ -982,9 +1056,9 @@ export function packageFindings(config: Config, account: string, rows: PackageRo
           ? `, ${devMajors.length} dev ${devMajors.length === 1 ? 'dependency' : 'dependencies'} by a major version`
           : '';
       out.push(finding('packages', script, 'outdated', runtimeMajors.length ? 'warning' : 'info',
-        `${behind.length} of ${compared.length} direct dependencies from the npm registry are behind the latest release${majorNote}: ${worst.join(', ')}.`,
-        { outdated: behind.length, major: majors.length, runtimeMajor: runtimeMajors.length, total: compared.length },
-        'Run npm outdated in the repository and update, reading the changelog of each major version first. See the full list on the Packages page.', DOCS));
+        `${behind.length} of ${compared.length} direct dependencies from the npm registry are behind the latest release${majorNote}: ${worst.join(', ')}. ${readFrom(repo)}`,
+        { outdated: behind.length, major: majors.length, runtimeMajor: runtimeMajors.length, total: compared.length, repo: repo.repo },
+        'Run npm outdated in the repository and update, reading the changelog of each major version first. See the full list on the Packages page. If the Worker is not deployed from that repository, correct it in Settings › npm Packages.', DOCS));
     }
 
     // 2. Known vulnerabilities (opt-in OSV check).
@@ -994,15 +1068,36 @@ export function packageFindings(config: Config, account: string, rows: PackageRo
         const allAdvs = vulnRows.flatMap((r) => (r.advisories ?? []).map((a) => ({ ...a, pkg: r.name, locked: r.locked, dev: r.dev })));
         allAdvs.sort((a, b) => Number(a.dev) - Number(b.dev) || ADV_RANK[a.severity] - ADV_RANK[b.severity]);
         const runtimeHigh = allAdvs.filter((a) => !a.dev && (a.severity === 'critical' || a.severity === 'high'));
+        const waiting = allAdvs.filter((a) => a.unread && (a.tries ?? 0) < MAX_DETAIL_TRIES).length;
+        const failed = allAdvs.filter((a) => a.unread).length - waiting;
+        const severities = `${waiting ? ` The severity of ${waiting} is not read yet and follows on the next scans.` : ''}${failed ? ` OSV.dev did not answer about the severity of ${failed}, which is asked for again once a day.` : ''}`;
         const top = allAdvs.slice(0, 3).map((a) => `${a.pkg}@${a.locked} (${a.id}${a.fixed ? `, fix ${a.fixed}` : ''})`);
         out.push(finding('packages', script, 'vulnerable', runtimeHigh.length ? 'critical' : 'warning',
-          `${allAdvs.length} known ${allAdvs.length === 1 ? 'vulnerability' : 'vulnerabilities'} in ${vulnRows.length} direct ${vulnRows.length === 1 ? 'dependency' : 'dependencies'}: ${top.join(', ')}.`,
-          { vulnerable: vulnRows.length, advisories: allAdvs.length, runtimeCriticalHigh: runtimeHigh.length },
-          'Update the affected packages to a fixed version, test with wrangler dev, commit the lockfile and deploy. See the Packages page for advisory links.', OSV_DOCS));
+          `${allAdvs.length} known ${allAdvs.length === 1 ? 'vulnerability' : 'vulnerabilities'} in ${vulnRows.length} direct ${vulnRows.length === 1 ? 'dependency' : 'dependencies'}: ${top.join(', ')}.${severities} ${readFrom(repo)}`,
+          { vulnerable: vulnRows.length, advisories: allAdvs.length, runtimeCriticalHigh: runtimeHigh.length, repo: repo.repo },
+          'Check that the Worker is deployed from that repository (Settings › npm Packages), and open each advisory from the Packages page: some apply only to one mode or option of a package. If it applies, update to a fixed version, test with wrangler dev, commit the lockfile and deploy.', OSV_DOCS));
       }
     }
   }
   return out;
+}
+
+/**
+ * Drops what was read for Workers whose mapping a settings save changed, and makes them due, so that
+ * the next scan reads the new lockfile. Kept, the packages of the earlier repository would be shown
+ * under the new one's name for up to a day. A key without an account applies in every account.
+ */
+export function remappedStatements(db: D1Database, before: Config, after: Config): D1PreparedStatement[] {
+  const [b, a] = [before.packageRepos, after.packageRepos];
+  const changed = Object.keys({ ...b, ...a }).filter((k) => JSON.stringify(b[k]) !== JSON.stringify(a[k]));
+  if (!changed.length) return [];
+  const keys = JSON.stringify(changed.map((k) => ({ account: k.includes(':') ? k.slice(0, k.indexOf(':')) : null, script: k.slice(k.indexOf(':') + 1) })));
+  const matches = (account: string, script: string) =>
+    `EXISTS (SELECT 1 FROM json_each(?1) AS m WHERE json_extract(m.value,'$.script') = ${script} AND COALESCE(json_extract(m.value,'$.account'), ${account}) = ${account})`;
+  return [
+    db.prepare(`DELETE FROM worker_packages WHERE ${matches('worker_packages.account', 'worker_packages.script')}`).bind(keys),
+    db.prepare(`UPDATE workers SET packages_checked_at = NULL, packages_error = NULL WHERE ${matches('workers.account', 'workers.name')}`).bind(keys),
+  ];
 }
 
 export interface RawPackageDbRow {

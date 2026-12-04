@@ -4,16 +4,18 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { FindingListItem } from '../../../src/shared/types';
+  import CopyButton from '../components/CopyButton.svelte';
   import FindingRow from '../components/FindingRow.svelte';
   import Icon from '../components/Icon.svelte';
   import { api, ApiError, num } from '../lib/api';
+  import { findingsText } from '../lib/copyText';
   import { setParam } from '../lib/route';
 
   type Status = 'open' | 'acknowledged' | 'snoozed' | 'resolved';
-  let { params, account, query, onUnauthorized, onChanged }: {
+  let { params, account, query, onUnauthorized, onChange }: {
     params: URLSearchParams; account: string | null; query: string; onUnauthorized: () => void;
-    /** A status changed here: the overview's counts are stale. */
-    onChanged: () => void;
+    /** Waits for a change of status, refreshes the overview's counts, and reports a failure. True when it went through. */
+    onChange: (request: Promise<unknown>) => Promise<boolean>;
   } = $props();
 
   const TABS: { id: Status; label: string; empty: string }[] = [
@@ -41,18 +43,15 @@
     }
   }
   $effect(() => {
-    void status; void account;
-    list = null;
+    list = api.findings.seen(status, account ?? undefined);
     load();
   });
   function pick(s: Status) {
     status = s;
     setParam('status', s === 'open' ? null : s);
   }
-  async function act(p: Promise<unknown>) {
-    await p;
-    onChanged();
-    await load();
+  async function act(request: Promise<unknown>) {
+    if (await onChange(request)) await load();
   }
   const shown = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -82,8 +81,13 @@
         <button type="button" role="tab" aria-selected={status === t.id} onclick={() => pick(t.id)}>{t.label}</button>
       {/each}
     </div>
-    {#if (status === 'acknowledged' || status === 'snoozed') && shown.length}
-      <button type="button" disabled={busy} onclick={restoreAll}><Icon name="undo" size={16} /> Restore {shown.length === 1 ? 'it' : `all ${num(shown.length)}`}</button>
+    {#if shown.length}
+      <div class="bar-actions">
+        {#if status === 'acknowledged' || status === 'snoozed'}
+          <button type="button" disabled={busy} onclick={restoreAll}><Icon name="undo" size={16} /> Restore {shown.length === 1 ? 'it' : `all ${num(shown.length)}`}</button>
+        {/if}
+        <CopyButton text={() => findingsText(shown)} title="Copy the findings listed here as text, to paste into an AI assistant or a ticket" label="Copy findings" />
+      </div>
     {/if}
   </div>
 
@@ -109,6 +113,7 @@
   /* Wide tables scroll inside their card instead of widening the page. */
   .inbox > :global(*) { min-width: 0; }
   .bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .bar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .tabs { width: fit-content; max-width: 100%; overflow-x: auto; }
   .tabs button[aria-selected='true'] { background: var(--chip); color: var(--chip-text); font-weight: 600; }
   .list { list-style: none; margin: 0; padding: 0; overflow: hidden; }

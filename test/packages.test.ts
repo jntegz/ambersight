@@ -4,11 +4,11 @@
 /// <reference types="node" />
 import { timingSafeEqual } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ConfigError, parseConfig } from '../src/shared/config';
+import { ConfigError, parseConfig, type Config } from '../src/shared/config';
 import { buildWorkerDetail } from '../src/worker/analytics';
 import { setSettings, upsertAccount } from '../src/worker/db';
 import type { Env } from '../src/worker/env';
-import { buildPackages, fetchOsvBatch, listGithubRepos, lockfileUrl, LockfileError, npmLatest, parseBunLock, parseLockfile, parsePnpmLock, parseYarnLock, REPO_NOT_ALLOWED, repoAllowed, repoAllowlist, semverGap } from '../src/worker/packages';
+import { buildPackages, fetchOsvBatch, listGithubRepos, lockfileUrl, LockfileError, npmLatest, parseBunLock, parseLockfile, parsePnpmLock, parseYarnLock, remappedStatements, REPO_NOT_ALLOWED, repoAllowed, repoAllowlist, semverGap } from '../src/worker/packages';
 import { runScan } from '../src/worker/scan';
 import { plainWorker } from '../src/worker/tokenView';
 import { createD1 } from './d1';
@@ -186,6 +186,13 @@ function stub(opts: FakeOptions) {
   vi.stubGlobal('fetch', f.fn);
   return f;
 }
+const configOf = async (e: Env) => parseConfig(JSON.parse((await e.DB.prepare(`SELECT value FROM settings WHERE key = 'config'`).first<{ value: string }>())!.value));
+/** Runs one scan of acc1 against these answers and returns what was asked. */
+async function scanWith(opts: FakeOptions, e: Env, at: Date) {
+  const f = stub(opts);
+  await runScan(e, at, { account: 'acc1' });
+  return f;
+}
 const LOCKS = {
   'acme/api/package-lock.json': lock({ hono: '3.12.0', zod: '3.23.8' }, { wrangler: '4.10.0' }),
   'acme/jobs/cron/package-lock.json': lock({ zod: '3.22.0' }),
@@ -219,7 +226,6 @@ describe('scan with the Packages check', () => {
     ]);
   });
 
-  const configOf = async (e: Env) => parseConfig(JSON.parse((await e.DB.prepare(`SELECT value FROM settings WHERE key = 'config'`).first<{ value: string }>())!.value));
   const mixed = JSON.stringify({
     lockfileVersion: 3,
     packages: {
@@ -753,5 +759,230 @@ packages:
     const filtered = await listGithubRepos('ghtok', repoAllowlist('acme'));
     expect(filtered.repos).toEqual(['acme/allowed']);
     expect(filtered.owner).toBe('acme');
+  });
+
+  it('picks the OSV fixed version matching the locked major line for multi-major advisories', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.osv.dev/v1/querybatch') {
+        return new Response(JSON.stringify({
+          results: [
+            { vulns: [{ id: 'GHSA-2rq8-3rm6-2w8f' }] },
+            { vulns: [{ id: 'GHSA-2rq8-3rm6-2w8f' }] },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url === 'https://api.osv.dev/v1/vulns/GHSA-2rq8-3rm6-2w8f') {
+        return new Response(JSON.stringify({
+          summary: 'Route discovery DoS',
+          database_specific: { severity: 'HIGH' },
+          affected: [{
+            package: { ecosystem: 'npm', name: 'react-router' },
+            ranges: [
+              { type: 'SEMVER', events: [{ introduced: '7.0.0' }, { fixed: '7.18.5' }] },
+              { type: 'SEMVER', events: [{ introduced: '8.0.0' }, { fixed: '8.5.1' }] },
+            ],
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    }));
+    const res = await fetchOsvBatch([
+      { name: 'react-router', version: '7.18.4' },
+      { name: 'react-router', version: '8.5.0' },
+    ]);
+    expect(res[0].advisories[0].fixed).toBe('7.18.5');
+    expect(res[1].advisories[0].fixed).toBe('8.5.1');
+  });
+});
+
+describe('the fixed version of an advisory', () => {
+  const fixFor = async (version: string, ranges: [string, string?][]) => {
+    stub({ osv: { batch: { [`router@${version}`]: ['GHSA-range-1111'] }, vulns: { 'GHSA-range-1111': { severity: 'HIGH', summary: 's', ranges: { router: ranges, other: [['0', '99.0.0']] } } } } });
+    return (await fetchOsvBatch([{ name: 'router', version }]))[0].advisories[0].fixed;
+  };
+  // Newest release line first, and one range over several majors.
+  const LINES: [string, string?][] = [['8.3.0', '8.3.3'], ['8.0.0', '8.1.6'], ['7.0.0', '7.3.7'], ['0', '6.4.4']];
+
+  it('comes from the range the locked version is in, across majors too', async () => {
+    expect(await fixFor('8.3.1', LINES)).toBe('8.3.3');
+    expect(await fixFor('8.0.5', LINES)).toBe('8.1.6');
+    expect(await fixFor('7.3.6', LINES)).toBe('7.3.7');
+    expect(await fixFor('5.4.0', LINES)).toBe('6.4.4');
+  });
+
+  it('is never an older version or a release line the locked version is not on', async () => {
+    expect(await fixFor('9.1.0', [['7.0.0', '7.3.7'], ['9.0.0']])).toBeNull();
+    expect(await fixFor('6.9.0', [['7.0.0', '7.3.7'], ['0', '6.4.4']])).toBeNull();
+  });
+
+  it('is not a version that the same advisory still affects', async () => {
+    expect(await fixFor('3.4.17', [['0', '3.4.18'], ['3.4.18', '3.5.0']])).toBe('3.5.0');
+  });
+
+  it('is none when the version that fixes one range is in another that has no fix', async () => {
+    expect(await fixFor('1.5.0', [['1.0.0', '2.0.0'], ['2.0.0']])).toBeNull();
+    const withLast = async (version: string, last: string) => {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input).endsWith('/querybatch')
+        ? { results: [{ vulns: [{ id: 'GHSA-last-1111' }] }] }
+        : {
+            summary: 's', database_specific: { severity: 'HIGH' },
+            affected: [{ package: { ecosystem: 'npm', name: 'router' }, ranges: [
+              { type: 'SEMVER', events: [{ introduced: '1.0.0' }, { fixed: '2.0.0' }] },
+              { type: 'SEMVER', events: [{ introduced: '2.0.0' }, { last_affected: last }] },
+            ] }],
+          }))));
+      return (await fetchOsvBatch([{ name: 'router', version }]))[0].advisories[0].fixed;
+    };
+    expect(await withLast('1.5.0', '2.3.0')).toBeNull();
+    // Up to and including the last affected version, and no further.
+    expect(await withLast('1.5.0', '2.0.0')).toBeNull();
+    expect(await fixFor('1.5.0', [['1.0.0', '2.0.0'], ['2.0.1']])).toBe('2.0.0');
+  });
+
+  it('covers a prerelease of the fixed version, but not one that came after it', async () => {
+    expect(await fixFor('7.3.7-beta.1', LINES)).toBe('7.3.7');
+    expect(await fixFor('7.3.7+build-1', LINES)).toBeNull();
+  });
+});
+
+describe('advisories beyond what one scan reads', () => {
+  const ids = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `GHSA-${tag}-${String(i).padStart(4, '0')}`);
+  const hour = (n: number) => new Date(NOW.getTime() + n * 3_600_000);
+  const finding = (e: Env) => e.DB.prepare(`SELECT severity, message FROM findings WHERE module = 'packages' AND code = 'vulnerable' AND status = 'open'`).first<{ severity: string; message: string }>();
+
+  it('reads runtime dependencies first, then the rest on the next scans, and then rests for a day', async () => {
+    const dev = ids(10, 'devx');
+    const run = ids(3, 'runx');
+    const vulns = Object.fromEntries([...dev, ...run].map((id) => [id, { severity: id === run[2] ? 'CRITICAL' : 'LOW', summary: id, ranges: { bundler: [['0', '9.0.0']], hono: [['0', '4.0.0']] } as Record<string, [string, string?][]> }]));
+    // "bundler" sorts before "hono", so its advisories come first in OSV's answer.
+    const answers = { lockfiles: { 'acme/api/package-lock.json': lock({ hono: '3.12.0' }, { bundler: '1.0.0' }) }, npm: { hono: '3.12.0', bundler: '1.0.0' }, osv: { batch: { 'bundler@1.0.0': dev, 'hono@3.12.0': run }, vulns } };
+    const e = await setup({ osv: true, repos: { api: { repo: 'acme/api' } } });
+    const read = (f: ReturnType<typeof stub>) => f.calls.filter((c) => c.includes('/v1/vulns/')).map((c) => c.split('/').pop()!);
+
+    const first = read(await scanWith(answers, e, NOW));
+    expect(first).toHaveLength(8);
+    expect(first.slice(0, 3)).toEqual(run);
+    expect(await finding(e)).toMatchObject({ severity: 'critical', message: expect.stringContaining('The severity of 5 is not read yet') });
+
+    const second = read(await scanWith(answers, e, hour(1)));
+    expect(second.slice(0, 5).sort()).toEqual(dev.filter((id) => !first.includes(id)).sort());
+    const all = (await buildPackages(e.DB, 'acc1', await configOf(e), true)).workers[0].packages.flatMap((p) => p.advisories ?? []);
+    expect(all).toHaveLength(13);
+    expect(all.filter((a) => a.unread || a.severity === 'unknown' || !a.fixed)).toEqual([]);
+    expect((await finding(e))!.message).not.toContain('not read yet');
+
+    expect(read(await scanWith(answers, e, hour(2)))).toEqual([]);
+  });
+
+  it('does not keep asking for one that OSV.dev cannot answer, nor let it hold up the others', async () => {
+    const bad = ids(8, 'badx');
+    const good = ids(3, 'good');
+    const known = (id: string) => ({ severity: id === good[2] ? 'CRITICAL' : 'LOW', summary: id, ranges: { hono: [['0', '4.0.0']] } as Record<string, [string, string?][]> });
+    // Only the good ones have details: the others answer 404.
+    const answers = { lockfiles: { 'acme/api/package-lock.json': lock({ hono: '3.12.0' }) }, npm: { hono: '3.12.0' }, osv: { batch: { 'hono@3.12.0': [...bad, ...good] }, vulns: Object.fromEntries(good.map((id) => [id, known(id)])) } };
+    const e = await setup({ osv: true, repos: { api: { repo: 'acme/api' } } });
+    const osv = async (at: Date) => (await scanWith(answers, e, at)).calls.filter((c) => c.includes('api.osv.dev')).map((c) => c.split('/').pop()!);
+
+    expect((await osv(NOW)).slice(1)).toEqual(bad);
+    expect(await finding(e)).toMatchObject({ severity: 'warning', message: expect.stringContaining('The severity of 11 is not read yet') });
+    // Those not asked for yet go first, so the critical one is found on the next scan.
+    expect((await osv(hour(1))).slice(1, 4)).toEqual(good);
+    expect(await finding(e)).toMatchObject({ severity: 'critical', message: expect.stringContaining('The severity of 8 is not read yet') });
+    for (let h = 2; h < 6; h++) await osv(hour(h));
+    expect(await osv(hour(6))).toEqual([]);
+    expect((await finding(e))!.message).toContain('OSV.dev did not answer about the severity of 8, which is asked for again once a day.');
+    expect((await finding(e))!.message).not.toContain('not read yet');
+    // A day after the last read, with everything else.
+    expect((await osv(hour(40))).length).toBe(9);
+  });
+
+  it('keeps what it knows about an advisory it does not read again', async () => {
+    stub({ osv: { batch: { 'hono@3.12.0': ['GHSA-kept-1111', 'GHSA-left-2222'] } } });
+    const kept = { id: 'GHSA-kept-1111', severity: 'high' as const, summary: 'known', fixed: '4.0.0' };
+    // Stored by an older version, which did not mark what it had not read.
+    const left = { id: 'GHSA-left-2222', severity: 'unknown' as const, summary: null, fixed: null };
+    const [res] = await fetchOsvBatch([{ name: 'hono', version: '3.12.0', stored: [kept, left] }], 0);
+    expect(res.advisories).toEqual([kept, { ...left, unread: true }]);
+  });
+});
+
+describe('which repository a finding is about', () => {
+  const sites = `lockfileVersion: '9.0'
+importers:
+  sites/shop:
+    dependencies:
+      hono:
+        specifier: ^3.12.0
+        version: 3.12.0
+packages:
+  hono@3.12.0:
+    resolution: {integrity: sha512-abc}
+`;
+  const answers = {
+    lockfiles: { 'acme/shop/package-lock.json': lock({ router: '7.0.0' }), 'acme/sites/pnpm-lock.yaml': sites },
+    npm: { router: '8.0.0', hono: '4.6.0' },
+    osv: { batch: { 'router@7.0.0': ['GHSA-shop-1111'], 'hono@3.12.0': ['GHSA-site-2222'] }, vulns: { 'GHSA-shop-1111': { severity: 'HIGH' }, 'GHSA-site-2222': { severity: 'HIGH' } } },
+  };
+  const open = async (e: Env) => (await e.DB.prepare(`SELECT code, message, evidence FROM findings WHERE module = 'packages' AND status = 'open' ORDER BY code`).all<{ code: string; message: string; evidence: string }>()).results;
+
+  it('is in the message, with the folder', async () => {
+    const e = await setup({ osv: true, repos: { api: { repo: 'acme/sites', lockfile: 'pnpm', workspace: 'sites/shop' } } });
+    await scanWith(answers, e, NOW);
+    const rows = await open(e);
+    expect(rows.map((r) => r.code)).toEqual(['outdated', 'vulnerable']);
+    for (const r of rows) {
+      expect(r.message).toContain(' Read from "acme/sites", folder "sites/shop".');
+      expect(JSON.parse(r.evidence).repo).toBe('acme/sites');
+    }
+  });
+
+  it('drops the packages of the earlier repository when the mapping is changed, and reads the new one at the next scan', async () => {
+    const e = await setup({ osv: true, repos: { api: { repo: 'acme/shop' } } });
+    await scanWith(answers, e, NOW);
+    expect((await open(e))[1].message).toContain('router@7.0.0');
+
+    const before = await configOf(e);
+    const after = parseConfig({ ...before, packageRepos: { api: { repo: 'acme/sites', lockfile: 'pnpm', workspace: 'sites/shop' } } });
+    await e.DB.batch([setSettings(e.DB, { config: JSON.stringify(after) }), ...remappedStatements(e.DB, before, after)]);
+    await scanWith(answers, e, new Date(NOW.getTime() + 3_600_000));
+    const rows = await open(e);
+    expect(rows).toHaveLength(2);
+    expect(rows[1].message).toContain('hono@3.12.0');
+    expect(rows.some((r) => r.message.includes('router'))).toBe(false);
+  });
+
+  it('stores nothing of the earlier repository when the mapping is changed while a scan reads it', async () => {
+    const e = await setup({ osv: true, repos: { api: { repo: 'acme/shop' } } });
+    const before = await configOf(e);
+    const save = (after: Config) => e.DB.batch([setSettings(e.DB, { config: JSON.stringify(after) }), ...remappedStatements(e.DB, before, after)]);
+    /** Runs a scan during which `change` is saved, while the lockfile is on its way. */
+    const scanDuring = async (at: Date, change: () => Promise<unknown>) => {
+      const f = fakeFetch(answers);
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input instanceof Request ? input.url : input).includes('/contents/')) await change();
+        return f.fn(input, init);
+      });
+      await runScan(e, at, { account: 'acc1' });
+    };
+    const stored = async () => (await e.DB.prepare('SELECT name FROM worker_packages ORDER BY name').all<{ name: string }>()).results.map((r) => r.name);
+    const checked = () => e.DB.prepare(`SELECT packages_checked_at AS at FROM workers WHERE name = 'api'`).first<string>('at');
+
+    await scanDuring(NOW, () => save(parseConfig({ ...before, packageRepos: { api: { repo: 'acme/sites', lockfile: 'pnpm', workspace: 'sites/shop' } } })));
+    expect(await stored()).toEqual([]);
+    expect(await checked()).toBeNull();
+    // Another setting saved meanwhile is no reason to read the lockfile again.
+    const now = await configOf(e);
+    const at = new Date(NOW.getTime() + 3_600_000);
+    await scanDuring(at, () => setSettings(e.DB, { config: JSON.stringify(parseConfig({ ...now, retentionDays: 60 })) }).run());
+    expect(await stored()).toEqual(['hono']);
+    expect(await checked()).toBe(at.toISOString());
+  });
+
+  it('resets only the mappings that changed, per account', () => {
+    const db = createD1();
+    const base = parseConfig({ version: 1, packageRepos: { 'acc1:api': { repo: 'acme/api' }, web: { repo: 'acme/web' } } });
+    expect(remappedStatements(db, base, parseConfig({ ...base, retentionDays: base.retentionDays }))).toEqual([]);
+    expect(remappedStatements(db, base, parseConfig({ ...base, packageRepos: { ...base.packageRepos, web: { repo: 'acme/web', workspace: 'apps/web' } } }))).toHaveLength(2);
   });
 });

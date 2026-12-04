@@ -23,6 +23,11 @@ const minimalMeta = (name: string): WorkerMeta => ({
 });
 
 describe('config', () => {
+  it('replaces the retired default AI model and leaves any other choice alone', () => {
+    const withModel = (aiModel: string) => parseConfig({ ...defaultConfig(), digest: { ...defaultConfig().digest, aiModel } }).digest.aiModel;
+    expect(withModel('@cf/meta/llama-3.2-3b-instruct')).toBe(defaultConfig().digest.aiModel);
+    expect(withModel('@cf/example/other-model')).toBe('@cf/example/other-model');
+  });
   it('round-trips the defaults and fills missing sections', () => {
     expect(parseConfig(defaultConfig())).toEqual(defaultConfig());
     expect(parseConfig({ version: 1 })).toEqual(defaultConfig());

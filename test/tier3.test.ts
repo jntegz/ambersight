@@ -4,8 +4,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultConfig, parseConfig } from '../src/shared/config';
 import { verifyTurnstile } from '../src/worker/auth';
-import { setAccountState, setSettings, upsertAccount } from '../src/worker/db';
-import { aiSummary, digestData, renderDigest } from '../src/worker/digest';
+import { getSettings, setAccountState, setSettings, upsertAccount } from '../src/worker/db';
+import { aiSummary, aiSummaryProblem, digestData, renderDigest } from '../src/worker/digest';
 import type { Env, ScanMessage } from '../src/worker/env';
 import { deprecationFindings } from '../src/worker/hygiene';
 import { reportHtml } from '../src/worker/report';
@@ -118,6 +118,45 @@ describe('digest', () => {
     expect(await aiSummary(e, config, d)).toBe('Fix the public preview URLs on api first , then the cron.');
     expect(await aiSummary(newEnv({ AI: { run: async () => { throw new Error('quota'); } } }), config, d)).toBeNull();
     expect(await aiSummary(newEnv(), config, d)).toBeNull(); // no binding
+    // Newer models answer in the chat completions form.
+    expect(await aiSummary(newEnv({ AI: { run: async () => ({ choices: [{ message: { content: 'Start with api.' } }] }) } }), config, d)).toBe('Start with api.');
+  });
+
+  it('says in Settings why the summary is missing, until it works or the model changes', async () => {
+    const state: { answer: () => unknown } = { answer: () => { throw new Error('5028: This model was deprecated on 2026-11-20 https://api.example/secret'); } };
+    const e = newEnv({ AI: { run: async () => state.answer() } });
+    const config = defaultConfig();
+    config.digest.aiSummary = true;
+    const d = [{ id: 'a', label: 'A', plan: 'free' as const, rows: [{ id: '1', script: 'api', severity: 'critical' as const, message: 'x', action: 'x' }], requests: 0, errors: 0, added: [], removed: [], deploys: [], headroom: [], movers: [], cost: null, cfAlerts: 0, housekeeping: { open: 0, resolved: 0 }, tags: new Map() }];
+    const problem = async (c = config) => aiSummaryProblem(await getSettings(e.DB), c);
+    expect(await problem()).toBeNull();
+    expect(await aiSummary(e, config, d)).toBeNull();
+    expect(await problem()).toBe('Cloudflare has retired this model. Choose another one.');
+    // Cloudflare's own text is not kept.
+    expect(JSON.stringify(await getSettings(e.DB))).not.toContain('api.example');
+    expect(await problem({ ...config, digest: { ...config.digest, aiModel: '@cf/other/model' } })).toBeNull();
+    expect(await problem({ ...config, digest: { ...config.digest, aiSummary: false } })).toBeNull();
+    for (const [thrown, says] of [
+      ["4006: you have used up your daily free allocation of 10,000 neurons, please upgrade to Cloudflare's Workers Paid plan if you would like to continue usage.", 'free daily allocation'],
+      ['3036: Account limited', 'free daily allocation'],
+      ['5035: not on this plan', 'needs Workers Paid'],
+      ['5028: gone', 'retired'],
+      ['5007: No such model @cf/x/y or task', 'does not know'],
+      ['3040: Capacity temporarily exceeded, please try again. (request 1410350281)', 'did not answer'],
+    ]) {
+      state.answer = () => { throw new Error(thrown); };
+      await aiSummary(e, config, d);
+      expect(await problem(), thrown).toContain(says);
+    }
+    // A digest with nothing to summarise did not fail.
+    expect(await aiSummary(e, config, [{ ...d[0], rows: [] }])).toBeNull();
+    expect(await problem()).toBeNull();
+    state.answer = () => ({ response: '' });
+    await aiSummary(e, config, d);
+    expect(await problem()).toContain('no text');
+    state.answer = () => ({ response: 'Fix api.' });
+    expect(await aiSummary(e, config, d)).toBe('Fix api.');
+    expect(await problem()).toBeNull();
   });
 });
 

@@ -24,6 +24,9 @@ export const CHECK_TITLES: Record<string, string> = {
   'budget:free-daily-kv-deletes': 'Free KV deletes running out',
   'budget:free-daily-kv-lists': 'Free KV list requests running out',
   'budget:free-daily-do-requests': 'Free Durable Object requests running out',
+  'budget:free-daily-do-duration': 'Free Durable Object duration running out',
+  'budget:free-daily-do-rows-read': 'Free Durable Object rows read running out',
+  'budget:free-daily-do-rows-written': 'Free Durable Object rows written running out',
   'budget:free-daily-queue-ops': 'Free Queue operations running out',
   'budget:free-daily-workflow-steps': 'Free Workflow steps running out',
   'budget:free-daily-ai-neurons': 'Workers AI daily allocation',
@@ -202,6 +205,9 @@ export function quoted(name: string, max = 100): string {
 /** Evidence fields holding a name from Cloudflare, which the finding's sentence may repeat. */
 const NAME_EVIDENCE = ['project', 'pagesDev', 'alsoOn', 'workersDev', 'hosts', 'zone', 'record', 'target', 'binding', 'tailConsumer', 'route', 'worker', 'domain', 'database', 'production', 'other', 'kv', 'd1', 'r2', 'queues', 'do', 'resource'];
 
+/** `workersDev` is a host name in two checks and the plain word "off" in a third, where it is our own text. */
+const isName = (key: string, value: unknown): value is string => typeof value === 'string' && !(key === 'workersDev' && value === 'off');
+
 /** A span `quoted` made: whole words between quotes. A stray quote inside a name does not open one. */
 const QUOTED_SPAN = '(?<![\\w"])"[^"\\r\\n]*"(?![\\w"])';
 
@@ -212,7 +218,7 @@ const QUOTED_SPAN = '(?<![\\w"])"[^"\\r\\n]*"(?![\\w"])';
  * quote marks is still quoted whole.
  */
 export function quoteNames(message: string, evidence: Record<string, unknown>, extra: string[] = []): string {
-  const names = [...new Set([...extra, ...NAME_EVIDENCE.flatMap((k) => (typeof evidence[k] === 'string' ? (evidence[k] as string).split(', ') : []))])]
+  const names = [...new Set([...extra, ...NAME_EVIDENCE.flatMap((k) => { const v = evidence[k]; return isName(k, v) ? v.split(', ') : []; })])]
     .filter((x) => x.length >= 2 && x.length <= 200)
     .sort((a, b) => b.length - a.length)
     .slice(0, 12);

@@ -1,6 +1,6 @@
 # Checks
 
-Ambersight runs 92 checks. A row that lists several IDs, one per resource kind, counts as one check per ID. Each one below lists the ID you see in the dashboard and in `config.json`, how severe it is, exactly when it fires, and what to do about it. The numbers are the defaults. Most of them can be changed globally, per group or per Worker (see [configuration.md](configuration.md)).
+Ambersight runs 95 checks. A row that lists several IDs, one per resource kind, counts as one check per ID. Each one below lists the ID you see in the dashboard and in `config.json`, how severe it is, exactly when it fires, and what to do about it. The numbers are the defaults. Most of them can be changed globally, per group or per Worker (see [configuration.md](configuration.md)).
 
 Every finding in the dashboard carries the evidence behind it, a suggested fix and a link to the matching Cloudflare docs page. When the problem goes away, the finding resolves on its own at the next scan.
 
@@ -60,11 +60,14 @@ The Free plan has more daily limits than requests, and every one is **per accoun
 | `budget:free-daily-kv-deletes` | 1,000 deletes | Same | Use expiring keys (TTL) instead of deleting. |
 | `budget:free-daily-kv-lists` | 1,000 list requests | Same | Keep an index key instead of listing. |
 | `budget:free-daily-do-requests` | 100,000 Durable Object requests | Same | Look for chatty clients or alarms that fire too often. |
+| `budget:free-daily-do-duration` | 13,000 GB-seconds of Durable Object duration (one object active for about 28 hours) | Same | Use the WebSocket Hibernation API; look for timers and alarms that keep objects awake. |
+| `budget:free-daily-do-rows-read` | 5,000,000 rows read from Durable Object storage | Same | Keep hot values in memory; add an index. |
+| `budget:free-daily-do-rows-written` | 100,000 rows written to Durable Object storage | Same | Batch writes. Each `setAlarm()` counts as one. |
 | `budget:free-daily-queue-ops` | 10,000 Queue operations | Same | Batch messages; check for a consumer that retries every message. |
 | `budget:free-daily-workflow-steps` | 3,000 Workflow steps | Same | Combine small steps. |
 | `budget:free-daily-ai-neurons` | 10,000 Workers AI neurons | Same on Free. On Paid, info once the free allocation is used, since the rest is billed. | Use a smaller model or cache answers. |
 
-Threshold settings: `budgetWarn` (0.7), `budgetCritical` (0.9), shared with the request budget. The Workers AI dataset is not in Cloudflare's documentation, so that check may say the data is unavailable.
+Threshold settings: `budgetWarn` (0.7), `budgetCritical` (0.9), shared with the request budget. The Workers AI dataset and the Durable Object duration and row fields are not in Cloudflare's documentation, so those checks stay quiet on an account that does not return them.
 
 ## Storage caps
 
@@ -180,14 +183,24 @@ Threshold setting: `compatAgeMonths` (12).
 
 | Check | Severity | Fires when | What to do |
 | --- | --- | --- | --- |
-| `exposure:previews-without-workers-dev` | Critical | Preview URLs are public, although `workers.dev` is off. People often assume turning off `workers.dev` turns off previews too. It does not. | Set `preview_urls = false`, or put previews behind Cloudflare Access. |
-| `exposure:preview-urls` | Warning | Every version of the Worker gets a public preview URL. | Set `preview_urls = false` unless you share previews on purpose. To fix the whole group at once: **Workers & Pages › Protect all Workers › Enable Access › Previews only**. |
+| `exposure:previews-without-workers-dev` | Critical | Preview URLs are public and not behind Cloudflare Access, although `workers.dev` is off. People often assume turning off `workers.dev` turns off previews too. It does not. | Set `preview_urls = false`, or put previews behind Cloudflare Access. |
+| `exposure:preview-urls` | Warning | Every version of the Worker gets a public preview URL that Cloudflare Access does not cover. | Set `preview_urls = false` unless you share previews on purpose. To fix the whole group at once: **Workers & Pages › Protect all Workers › Enable Access › Previews only**. |
 | `exposure:workers-dev-duplicate` | Warning | The Worker answers on `workers.dev` and also on a route or custom domain. | Requests on `workers.dev` skip your zone settings, such as WAF rules and Access. Set `workers_dev = false` if you do not use it. |
-| `exposure:workers-dev-public` | Info | The Worker answers only on `workers.dev`. | Fine if you meant it. Set `workers_dev = false` for internal Workers. |
+| `exposure:workers-dev-public` | Info | The Worker answers only on `workers.dev`, without Cloudflare Access. | Fine if you meant it. Set `workers_dev = false` for internal Workers. |
 | `exposure:pages-dev-public` | Info | A Pages project has a custom domain, and its `*.pages.dev` address still answers. | Requests to `pages.dev` skip your zone's WAF, bot and rate-limiting rules. Redirect it to your domain with a Bulk Redirect, or put it behind Cloudflare Access. |
-| `exposure:not-behind-access` | Warning. **Off by default.** | A public URL of the Worker (route, custom domain or `workers.dev`) is not covered by a Cloudflare Access application. | Ignore it for public sites. For internal tools, add a self-hosted Access application for those hostnames. |
+| `exposure:not-behind-access` | Warning. **Off by default.** | A public URL of the Worker (route, custom domain or `workers.dev`) is not covered by a Cloudflare Access application. | Ignore it for public sites. For an internal tool, open the Worker's **Access** tab and choose **Protect this Worker behind Access**. |
 
-Only Workers with a `fetch` handler count for the `workers.dev` checks. For the Access check, an application scoped to a path covers only that path, so it does not count, and `*.example.com` covers subdomains but not `example.com` itself. Turn the check on in **Settings › Checks**. It needs the *Access: Apps and Policies Read* permission.
+Only Workers with a `fetch` handler count for the `workers.dev` checks.
+
+**How Cloudflare Access counts.** Ambersight reads the account's Access applications once a day, if the token has the optional *Access: Apps and Policies Read* permission. **Without it, Ambersight cannot see Access at all**, and a Worker or preview you protected keeps its finding: add the permission, or acknowledge the finding.
+
+- An application for **one Worker** (the Worker's **Access** tab) covers every address it has and its previews. One for **previews only** covers just those. **Protect all Workers** does the same for the whole account.
+- An application for a **hostname** covers that hostname. One scoped to a path covers only that path, so it does not count. As in Cloudflare, `*.example.com` covers one level: `a.example.com`, but not `example.com` or `a.b.example.com`. One for `*.<your-subdomain>.workers.dev` or `*-<worker>.<your-subdomain>.workers.dev` covers previews.
+- The most specific application decides: `blog.example.com` left open stays open under a protected `*.example.com`.
+- A **Bypass** or **Service Auth** policy that includes everyone lets everyone in, even next to an Allow policy, because Cloudflare looks at it first. So does a destination whose `/*` is made public. Those count as open, also when the rest of the application is protected. A Bypass for some addresses only does not. One for a **rule group** does: Cloudflare names the group without its rules, so Ambersight cannot tell whether it includes everyone. If yours does not, acknowledge the finding, or put the rules in the policy itself.
+- If the list cannot be read again for three days (or two inventory refreshes, when they are further apart), Ambersight stops relying on it and raises the findings again.
+
+`exposure:not-behind-access` is a separate switch in **Settings › Checks**, off by default because most Workers are public on purpose.
 
 ## Zombies and orphans
 
@@ -221,6 +234,8 @@ All of these are info-level housekeeping. They stay folded away in the overview 
 **Resources page.** **Resources** lists every KV namespace, D1 database, R2 bucket and queue with the Workers that bind it, its size, when it was last used and a status: *In use*, *Idle*, *Not bound* or *Used outside Workers*. Check it before deleting anything.
 
 **Export.** **Export .md** next to **Needs attention** (critical and warning) and next to **Housekeeping** (info) saves the findings as a Markdown checklist. The Housekeeping export ends with every cleanup command in one `sh` block, set to the right account with `CLOUDFLARE_ACCOUNT_ID`. The export covers the selected group, whatever the severity filter or search shows.
+
+**Copy as text.** **Copy findings** on a Worker's page and on the **Findings** page, and the copy icon on every finding, put the same facts on the clipboard, to paste into an AI assistant or a ticket: the check, the message, what it means, the suggested fix, the evidence and how long it has been open. Left out are evidence that names a person, the account, and the commands that delete something, because an assistant with a terminal could run them. Worker and resource names are in it, and what you paste goes to the company that runs the assistant. To let an assistant ask by itself, see [mcp.md](mcp.md).
 
 The unbound checks wait until Ambersight has read every Worker's bindings at least once. On a large fleet that takes a few scans (see [how-it-works.md](how-it-works.md#large-fleets)), so they may appear a little after the others.
 
@@ -258,7 +273,7 @@ The audit log is read every 6 hours (it needs *Account Settings Read*, which the
 
 ## Packages
 
-**Off by default.** For each Worker you map to a GitHub repository in **Settings › npm Packages**, Ambersight reads its lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock` or `bun.lock`, including monorepo workspaces) once a day, takes the direct `dependencies` and `devDependencies` with their locked versions, and compares them with the latest release on the public npm registry. The **Packages** page lists them by Worker or by package as *locked → latest* (with CSV and Markdown export), and each mapped Worker's own page shows its packages too.
+**Off by default.** For each Worker you map to a GitHub repository in **Settings › npm Packages**, Ambersight reads its lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock` or `bun.lock`, including monorepo workspaces) once a day, takes the direct `dependencies` and `devDependencies` with their locked versions, and compares them with the latest release on the public npm registry. The **Packages** page lists them by Worker or by package as *locked → latest* (with CSV and Markdown export, and **Copy** for what the filters show), and each mapped Worker's own page shows its packages too, with a copy icon for all of them and their status.
 
 | Check | Severity | Fires when | What to do |
 | --- | --- | --- | --- |
@@ -268,14 +283,27 @@ The audit log is read every 6 hours (it needs *Account Settings Read*, which the
 
 **What is compared.** Only a package whose lockfile entry was resolved from the public npm registry under its own name is looked up on npm or OSV.dev. A package from a private registry, a Git URL, a local path, a workspace link or an alias, or one with no recorded source, is listed as **not compared**: its name is not sent anywhere and it gets no update or vulnerability advice, because a package of the same name on npm is not an update to it. (Note: `pnpm-lock.yaml` omits the registry host for default-registry packages; explicit non-npmjs tarballs, `git`, `directory`, `link:`, `file:`, `workspace:` and `npm:` aliases are marked not compared.) Rows stored by an older version have no source yet: until the lockfile is read again, which the first scans after the upgrade do, they keep their comparison with the version already stored, and nothing new is looked up for them.
 
+**How accurate a vulnerability finding is.** `packages:vulnerable` asks `api.osv.dev` about the exact package name and locked version in the mapped repository's lockfile. So every advisory it lists is a published one for that version. That does not make it a problem in your Worker. Check these points first:
+
+- **The repository.** The finding ends with the repository and folder it was read from. If the Worker is deployed from somewhere else, the finding is about another project: correct the mapping ([how](troubleshooting.md#a-finding-names-packages-the-worker-does-not-use)).
+- **Whether it applies.** OSV matches name and version, not your code. Some advisories apply only to one mode or option of a package, such as server-side rendering and not a browser-only app. The advisory says which.
+- **Direct dependencies only.** Only the direct `dependencies` and `devDependencies` of one `package.json` are checked, to stay within the Workers CPU and subrequest limits. For a monorepo that is the workspace you set, or the root if you set none, so a mapping without a workspace misses what the apps use. For the full tree, run `npm audit` (or your package manager's equivalent) in CI.
+- **The branch, not the deployed code.** Ambersight reads the lockfile on the mapped branch. After a fix is merged, the finding resolves even if the Worker has not been deployed yet, and the other way round.
+
+**The suggested fix** is the lowest version that fixes the advisory for the locked version, on the same release line when there is a fix there (`7.18.4 → 7.18.5`). You rarely need the major update that `packages:outdated` shows. With several advisories for one package, take the highest of their fixes. No fix is shown when there is none yet, or when the version that closes one affected range is itself in another that is still open.
+
+**Severity.** **Critical** only for a critical or high advisory on a runtime dependency. Advisories on `devDependencies`, and lower ones, stay **Warning**. A scan reads the details of at most 8 advisories, runtime dependencies first. Until the others are read, on the next scans, the finding says how many have no severity yet. One that OSV.dev does not answer about three times is asked for again once a day, and does not hold up the others.
+
 **Which repository a Worker belongs to.** A Worker's name does not say where its code lives: a Worker `shop-web` can be built from a monorepo while repositories called `shop`, or even `shop-web`, hold other projects. So **Settings › npm Packages** asks Cloudflare which repository and root directory [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) uses for each Worker, and suggests that, with the lockfile format and the folder or monorepo workspace filled in. This needs the optional *Workers CI Read* permission on `CF_API_TOKEN` ([how to add it](troubleshooting.md#cloudflare-was-not-asked-which-repository-each-worker-is-built-from)). The suggestions work as follows:
 
 - **From Cloudflare.** One button maps every unmapped Worker that Cloudflare builds from a GitHub repository. To place the lockfile, Ambersight asks GitHub which of the four lockfile names exist in the repository root and in the build's root directory. A lockfile in the root directory makes it the lockfile folder; one only in the repository root makes it a workspace.
 - **From the name.** A Worker deployed with Wrangler or another CI has no connection, and without the permission none can be read. Then a repository is suggested only if it has the Worker's full name, ignoring case, punctuation and a suffix such as `-production` or `-staging`. It is labelled as a guess and mapped by a separate button that lists every pair. A repository whose name is only part of the Worker's name is not suggested.
-- **Saved mappings are never changed for you.** If one points at a different repository or folder than Cloudflare builds from, its row says so and offers **Use Cloudflare's repository**. That changes the draft; nothing is stored until you press **Save**.
+- **A renamed GitHub owner.** Cloudflare keeps reporting the owner's old name. If `GITHUB_TOKEN` lists exactly one repository of that name under another owner, that is probably the same one, so a mapping to it is not called wrong. For an unmapped Worker it is offered with the guesses, next to the name Cloudflare reports: two owners can each have a repository called `website`, and the list holds the 100 updated last. Check that it is the same one.
+- **Saved mappings are never changed for you.** If one points at a different repository or folder than Cloudflare builds from, its row says so and offers **Use Cloudflare's repository**. That changes the draft; nothing is stored until you press **Save**. A saved mapping that neither Cloudflare nor the name supports, and that has no folder or workspace, gets a note that nothing confirms it. Without an answer from Cloudflare about that Worker there is no such note.
+- **A changed mapping takes effect at the next scan.** Saving it drops what was read from the earlier repository, and a scan that is reading that one at the time stores nothing of it.
 - **Other providers.** A Worker built from GitLab is shown as such and gets no suggestion: this check reads GitHub only.
 
-None of this is stored or read by a scan. It is read when a signed-in session opens that Settings tab, and API tokens cannot read it.
+What Cloudflare and GitHub answer for these suggestions is not stored or read by a scan. It is read when a signed-in session opens that Settings tab, and API tokens cannot read it.
 
 **Which repositories.** Anyone signed in can map a Worker to any repository `GITHUB_TOKEN` can read, and the Packages page then shows that repository's dependency names. Give the token only the repositories you mean to map. To enforce it from the deployment, set `GITHUB_REPO_ALLOWLIST` to owners or `owner/name` pairs: anything else is not read, what was stored for it is dropped, and the Worker gets a `packages:lockfile-unreadable` finding. Out-of-scope Workers are never read.
 
@@ -313,7 +341,7 @@ When you switch a check off, its open findings resolve, the same as if you had f
 | Free plan budget | Billing, to detect the plan. Without it, set the plan in **Settings › General**. |
 | Storage and log costs, unbound storage | Workers KV Storage, D1, Workers R2 Storage, Queues |
 | Exposure, orphaned routes and domains | Workers Routes, Zone |
-| Access coverage | Access: Apps and Policies. Off by default and not in the pre-filled token link; add it by hand when you turn the check on. |
+| Seeing which Workers and previews are behind Cloudflare Access, and the Access coverage check | Access: Apps and Policies. Optional and not in the pre-filled token link; add it by hand if you use Access. |
 | Checking the token's own permissions (setup wizard and daily) | API Tokens Read |
 | Pages | Pages Read (key `page`) |
 | Certificates | SSL and Certificates Read |

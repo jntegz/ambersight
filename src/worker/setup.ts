@@ -5,7 +5,8 @@ import { passphraseProblem } from '../shared/passphrase';
 import { passkeyCount } from './auth';
 import type { SetupStatus } from '../shared/types';
 import { CfClient } from './cf';
-import { configFrom, getSettings, listAccounts, pinnedAccounts } from './db';
+import { configFrom, getSettings, listAccounts, pinnedAccounts, type Preloaded } from './db';
+import { aiSummaryProblem } from './digest';
 import type { Env } from './env';
 import { operatorAddresses, recipients as allowedRecipients, SYSTEM_ALERT_UNDELIVERED, webhookKind } from './notify';
 import { repoAllowlist } from './packages';
@@ -16,15 +17,22 @@ export function writeScopes(permissions: string[]): string[] {
   return permissions.filter((p) => /\b(write|edit|admin|delete|purge|revoke)\b/i.test(p));
 }
 
-/** `accountId` previews another account the token can see; CF_ACCOUNT_ID always wins. */
-export async function setupStatus(env: Env, opts: { accountId?: string; behindAccess?: boolean } = {}): Promise<SetupStatus> {
-  const settings = await getSettings(env.DB);
-  const passkeys = await passkeyCount(env.DB);
+/**
+ * `accountId` previews another account the token can see; CF_ACCOUNT_ID always wins. `local` leaves out
+ * everything Cloudflare has to be asked for, which takes a second or two: the token was not checked
+ * then, and `accounts` holds only the watched ones. `known`: what the request has read already.
+ */
+export async function setupStatus(env: Env, opts: { accountId?: string; behindAccess?: boolean; local?: boolean; known?: Preloaded } = {}): Promise<Omit<SetupStatus, 'database'>> {
+  const [settings, passkeys, rows] = await Promise.all([
+    opts.known?.settings ?? getSettings(env.DB),
+    passkeyCount(env.DB),
+    opts.known?.accounts ?? listAccounts(env.DB, true),
+  ]);
   const pinned = pinnedAccounts(env.CF_ACCOUNT_ID);
-  const watched = pinned ?? (await listAccounts(env.DB)).map((a) => a.id);
+  const watched = pinned ?? rows.filter((a) => a.enabled === 1).map((a) => a.id);
   const recipients = allowedRecipients(env);
   const operators = operatorAddresses(env, configFrom(settings), watched);
-  const base: SetupStatus = {
+  const base: Omit<SetupStatus, 'database'> = {
     tokenActive: false,
     tokenError: null,
     accountId: null,
@@ -44,15 +52,19 @@ export async function setupStatus(env: Env, opts: { accountId?: string; behindAc
     accountPinned: Boolean(pinned),
     behindAccess: opts.behindAccess ?? false,
     githubRepoAllowlist: repoAllowlist(env.GITHUB_REPO_ALLOWLIST),
+    aiSummaryProblem: env.AI ? aiSummaryProblem(settings, configFrom(settings)) : null,
   };
+  if (opts.local) return { ...base, accounts: watched.map((id) => ({ id, name: rows.find((a) => a.id === id)?.name ?? id })) };
   if (!env.CF_API_TOKEN || env.CF_API_TOKEN.startsWith('paste-')) return { ...base, tokenError: 'CF_API_TOKEN is not set.' };
   try {
     const accounts = await CfClient.accounts(env.CF_API_TOKEN);
     const account = accounts.find((a) => a.id === (opts.accountId || pinned?.[0] || watched[0])) ?? accounts[0];
     if (!account) return { ...base, tokenError: 'The token cannot see any account. Add Account Settings Read or set CF_ACCOUNT_ID.' };
     const cf = new CfClient(env.CF_API_TOKEN, account.id);
-    const token = await cf.verifyToken();
-    const perms = await cf.tokenPermissions(token.id, token.owner);
+    const [{ token, perms }, detectedPlan] = await Promise.all([
+      cf.verifyToken().then(async (token) => ({ token, perms: await cf.tokenPermissions(token.id, token.owner) })),
+      cf.detectPlan(),
+    ]);
     return {
       ...base,
       tokenActive: token.status === 'active',
@@ -60,7 +72,7 @@ export async function setupStatus(env: Env, opts: { accountId?: string; behindAc
       accountId: account.id,
       accountName: account.name,
       accounts: accounts.map((a) => ({ id: a.id, name: a.name })),
-      detectedPlan: await cf.detectPlan(),
+      detectedPlan,
       writeScopes: perms ? writeScopes(perms) : null,
       readScopes: perms ? perms.filter((p) => !writeScopes([p]).length) : null,
     };

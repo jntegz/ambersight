@@ -8,13 +8,14 @@ import { CHECK_TITLES, checkOf, quoted, SAFE_NAME } from '../shared/findings';
 import { FREE_DAILY, type QuotaMetric, type StorageKind } from '../shared/limits';
 import type { Finding } from '../shared/types';
 import { estimate } from './cost';
-import { isoHour, planFrom, utcMidnight } from './db';
+import { isoHour, planFrom, setSettings, utcMidnight } from './db';
 import type { Env } from './env';
 import { esc, findingHtml, findingText, FONT, n, type Row } from './notify';
 import { activeAccounts } from './scheduler';
 
 const DAY = 86_400_000;
 const MAX_ROWS = 25;
+const DO_MISSING = 'Some or all Durable Object duration could not be read, so the real bill is higher.';
 
 export interface AccountDigest {
   id: string;
@@ -30,7 +31,7 @@ export interface AccountDigest {
   headroom: { label: string; peak: number }[];
   /** Workers whose requests changed most against the period before. */
   movers: { name: string; now: number; before: number }[];
-  cost: { monthToDate: number; forecast: number } | null;
+  cost: { monthToDate: number; forecast: number; /** Durable Object duration could not be read in full: see CostEstimate. */ doDurationMissing?: boolean } | null;
   cfAlerts: number;
   /** Housekeeping (info) findings open now, and resolved during the period. */
   housekeeping: { open: number; resolved: number };
@@ -48,7 +49,7 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
   const accounts = (await activeAccounts(env, now)).filter((a) => !only || only.includes(a.id));
   // Installs from before multi-account support may have findings under "" until the first scan.
   const ids = JSON.stringify(accounts.length ? accounts.map((a) => a.id) : ['']);
-  const [findings, totals, events, deploys, workers, quota, movers, month, storage, alerts, hk] = await db.batch([
+  const [findings, totals, events, deploys, workers, quota, movers, month, storage, alerts, hk, gaps] = await db.batch([
     db.prepare(
       `SELECT id, account, script, severity, module, code, message, action, evidence FROM findings
        WHERE status = 'open' AND account IN (SELECT value FROM json_each(?1)) AND severity IN (SELECT value FROM json_each(?2))
@@ -79,6 +80,7 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
       `SELECT account, SUM(status = 'open') AS open, SUM(status = 'resolved' AND last_seen >= ?2) AS resolved FROM findings
        WHERE severity = 'info' AND account IN (SELECT value FROM json_each(?1)) GROUP BY account`,
     ).bind(ids, since.toISOString()),
+    db.prepare(`SELECT account FROM account_state WHERE key = 'do_usage_missing' AND value = '1' AND account IN (SELECT value FROM json_each(?1))`).bind(ids),
   ]);
   const by = <T extends { account: string }>(rows: unknown[]) => {
     const m = new Map<string, T[]>();
@@ -116,7 +118,7 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
     if (plan === 'paid' && config.modules.cost) {
       const mt = MT.get(a.id) ?? [];
       const e = estimate(now, Object.fromEntries(mt.map((r) => [r.metric, r.v])), Object.fromEntries((S.get(a.id) ?? []).map((r) => [r.kind, r.bytes])), [], mt.reduce<string | null>((m, r) => (!m || r.first < m ? r.first : m), null));
-      cost = { monthToDate: e.monthToDate, forecast: e.forecast };
+      cost = { monthToDate: e.monthToDate, forecast: e.forecast, ...((gaps.results as { account: string }[]).some((r) => r.account === a.id) ? { doDurationMissing: true } : {}) };
     }
     const ev = E.get(a.id) ?? [];
     return {
@@ -185,8 +187,8 @@ export function renderDigest(
     html.push(H(opts.periodLabel), P(`${n(d.requests)} requests · ${n(d.errors)} errors${d.cfAlerts ? ` · ${n(d.cfAlerts)} Cloudflare notification${d.cfAlerts === 1 ? '' : 's'}` : ''}`));
     text.push('', `${opts.periodLabel}: ${n(d.requests)} requests, ${n(d.errors)} errors`);
     if (d.cost) {
-      html.push(H('Estimated bill'), P(`${usd(d.cost.monthToDate)} so far this month, about ${usd(d.cost.forecast)} by month end at list prices.`));
-      text.push(`Estimated bill: ${usd(d.cost.monthToDate)} so far, about ${usd(d.cost.forecast)} by month end`);
+      html.push(H('Estimated bill'), P(`${usd(d.cost.monthToDate)} so far this month, about ${usd(d.cost.forecast)} by month end at list prices.${d.cost.doDurationMissing ? ` ${DO_MISSING}` : ''}`));
+      text.push(`Estimated bill: ${usd(d.cost.monthToDate)} so far, about ${usd(d.cost.forecast)} by month end${d.cost.doDurationMissing ? `. ${DO_MISSING}` : ''}`);
     }
     if (d.headroom.length) {
       html.push(H('Free plan limits, busiest day'), P(d.headroom.map((h) => `${esc(h.label)}: <strong>${pctText(h.peak)}</strong>`).join('<br>')));
@@ -254,12 +256,16 @@ export function aiFacts(digests: AccountDigest[]): string[] {
 
 /**
  * A few plain sentences on what to fix first, from Workers AI (optional AI binding). The model gets
- * only `aiFacts`, and Workers AI runs inside Cloudflare. Any failure skips the summary.
+ * only `aiFacts`, and Workers AI runs inside Cloudflare. Any failure skips the summary, never the
+ * digest, and is noted for Settings as one of a few fixed sentences: Cloudflare's own text is not kept.
  */
 export async function aiSummary(env: Env, config: Config, digests: AccountDigest[]): Promise<string | null> {
   if (!config.digest.aiSummary || !env.AI) return null;
   const rows = aiFacts(digests);
-  if (!rows.length) return null;
+  if (!rows.length) {
+    await noteAiProblem(env, config, '');
+    return null;
+  }
   try {
     const out = (await env.AI.run(config.digest.aiModel, {
       max_tokens: 220,
@@ -267,9 +273,44 @@ export async function aiSummary(env: Env, config: Config, digests: AccountDigest
         { role: 'system', content: 'You summarise monitoring results for a busy developer. Each line gives a severity, a check, how many findings it raised and the Workers affected. Write 2 to 4 short plain sentences: what is most urgent and what to look at first. No lists, no markdown, no greetings, no em dashes. Do not invent facts that are not in the lines.' },
         { role: 'user', content: rows.join('\n') },
       ],
-    })) as { response?: string };
-    const text = (out.response ?? '').replace(/\s+/g, ' ').replace(/—/g, ',').trim();
+    })) as AiAnswer;
+    // Older models answer { response }, newer ones in the chat completions form.
+    const said = out?.response ?? out?.choices?.[0]?.message?.content;
+    const text = (typeof said === 'string' ? said : '').replace(/\s+/g, ' ').replace(/—/g, ',').trim();
+    await noteAiProblem(env, config, text ? '' : 'The model returned no text. Choose another one.');
     return text ? text.slice(0, 800) : null;
+  } catch (e) {
+    await noteAiProblem(env, config, aiProblem(String((e as Error)?.message ?? e)));
+    return null;
+  }
+}
+
+type AiAnswer = { response?: unknown; choices?: { message?: { content?: unknown } }[] } | null;
+
+/** Settings key: why the last summary failed, as { model, reason }. */
+const AI_PROBLEM = 'ai_summary_problem';
+
+/** Cloudflare's codes and wording (workers-ai/platform/errors). The quota message names Workers Paid too, so it is first. */
+function aiProblem(message: string): string {
+  if (/\b(3036|4006)\b|daily free allocation/i.test(message)) return 'The free daily allocation of Workers AI was used up. It starts again at 00:00 UTC.';
+  if (/\b5028\b|was deprecated on/i.test(message)) return 'Cloudflare has retired this model. Choose another one.';
+  if (/\b5035\b|requires a workers paid plan/i.test(message)) return 'This model needs Workers Paid. Choose another one.';
+  if (/\b(5007|3042)\b|no such model/i.test(message)) return 'Workers AI does not know this model. Check its ID.';
+  if (/\b(5016|5018|3041)\b/.test(message)) return 'This account may not use this model. Choose another one.';
+  return 'Workers AI did not answer. The next digest tries again.';
+}
+
+async function noteAiProblem(env: Env, config: Config, reason: string): Promise<void> {
+  // An unchanged value writes nothing.
+  await setSettings(env.DB, { [AI_PROBLEM]: reason ? JSON.stringify({ model: config.digest.aiModel, reason }) : '' }).run().catch(() => {});
+}
+
+/** Why the last digest has no summary, while the summary is on and the same model is still chosen. */
+export function aiSummaryProblem(settings: Record<string, string>, config: Config): string | null {
+  if (!config.digest.aiSummary || !settings[AI_PROBLEM]) return null;
+  try {
+    const p = JSON.parse(settings[AI_PROBLEM]) as { model?: unknown; reason?: unknown };
+    return p.model === config.digest.aiModel && typeof p.reason === 'string' ? p.reason : null;
   } catch {
     return null;
   }

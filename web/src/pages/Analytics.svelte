@@ -30,9 +30,13 @@
 
   // Only the latest request may set the page: a slow answer for an older range is dropped.
   let seq = 0;
+  let shownFor: string | null = null;
   async function load() {
     const mine = ++seq;
     error = '';
+    // Another range may replace the charts when it arrives. Another account's must not stay until then.
+    data = api.analytics.seen(range, account ?? undefined) ?? (account === shownFor ? untrack(() => data) : null);
+    shownFor = account;
     try {
       const d = await api.analytics(range, account ?? undefined);
       if (mine !== seq) return;
@@ -241,7 +245,7 @@
           <h2>Bill per month</h2>
           <Chart labels={data.cost.months.map((m) => `${m.month}-01`)} granularity="day" title="Estimated bill per month" csvName="ambersight-bill-by-month"
             series={[{ label: 'Estimated bill', values: data.cost.months.map((m) => m.amount), tone: 'accent', kind: 'bar' }]} format={usd} />
-          <p class="hint">Estimated from usage at list prices of {data.cost.pricesAsOf}, with the monthly included usage and the $5 subscription. Months Ambersight did not watch in full are partial.</p>
+          <p class="hint">Estimated from usage at list prices of {data.cost.pricesAsOf}, with the monthly included usage and the $5 subscription. Months Ambersight did not watch in full are partial.{#if data.cost.doDurationMissing}{' '}Some or all of this month's Durable Object duration could not be read from Cloudflare, so the real bill is higher.{/if}</p>
         </article>
         <article class="card panel">
           <h2>Usage at list price per day</h2>

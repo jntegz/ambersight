@@ -26,17 +26,21 @@ You have a dozen Workers, maybe fifty. One is quietly burning through the free p
 
 The Cloudflare dashboard shows you each Worker on its own. **Ambersight shows you the fleet** and tells you which Workers need attention, and why, in plain sentences.
 
-It runs as **one Worker in your own Cloudflare account**. Every hour it reads your Workers' settings and metrics with a read-only API token, runs 92 checks, and gives you a ranked list of what to fix. One install can watch every account the token can see. Alerts go to e-mail, Slack, Discord, Telegram or any webhook.
+It runs as **one Worker in your own Cloudflare account**. Every hour it reads your Workers' settings and metrics with a read-only API token, runs 95 checks, and gives you a ranked list of what to fix. One install can watch every account the token can see. Alerts go to e-mail, Slack, Discord, Telegram or any webhook.
 
 - **On the Free plan**, the risk is an outage. Past 100,000 requests in a day, your Workers answer with Error 1027 until midnight UTC (only a route set to fail open skips its Worker instead), and the same goes for 1,000 KV writes, 5 million D1 rows read and the other daily limits. Ambersight warns you at 70% and again at 90% of each one, with the time you will hit it at today's pace.
 - **On Workers Paid**, the risk is the bill. Cloudflare's spending limit covers only requests and CPU time, and it is not an exact maximum: usage goes on while the block catches up, and when it lands, every Worker in the account stops. Until then, a loop, a retry storm or a crawler is billed for every hour it runs. Ambersight compares each Worker's last hour with its usual hour and alerts you at 5x, for requests, CPU time, subrequests and D1, KV, R2, Queues and Durable Object operations. It also catches Durable Object or Queue work that runs while nobody uses the app, and shows the estimated bill in dollars.
 
-> **New in 1.1.5**
-> - **Passkeys**: sign in with a fingerprint, face or PIN. The first passkey turns passphrase sign-in off; the passphrase stays for recovery.
-> - **E-mailed sign-in links**: a one-time link to the operators when no passkey is at hand.
-> - **Packages repositories from Workers Builds**: Settings suggests the repository and folder Cloudflare builds each Worker from.
-> - **Clearer client mail**: client digests and reports name each account by its label from Settings. Set one for each client account.
-> - **Security updates and improvements.** See the [changelog](CHANGELOG.md#115-2026-11-24).
+> **New in 1.1.6**
+> - **Ask an AI assistant about your Workers**: a read-only MCP server for Claude Code, Cursor and others, with the API tokens you already have. See [docs/mcp.md](docs/mcp.md).
+> - **Much faster pages**: one to three trips to the database instead of up to eleven, and the setup wizard tells you when the database is on another continent.
+> - **Cloudflare Access is recognised** on a whole Worker, its previews or all Workers. Add the optional *Access: Apps and Policies Read* permission if you use Access.
+> - **Durable Object duration and rows** count in the estimated bill, and have their own Free plan checks.
+> - **Copy findings and packages** as text, to paste into an AI assistant or a ticket.
+> - **More reliable package findings**: each one names the repository it was read from and the fix for your release line.
+> - **The AI digest summary works again**, with a model Cloudflare has not retired. Read the [upgrade notes and the full list](CHANGELOG.md#116-2026-12-04).
+>
+> **New in 1.1.5:** passkeys, e-mailed sign-in links, package repositories taken from Workers Builds, and client mail that names each account by its label. See the [changelog](CHANGELOG.md#115-2026-11-24).
 >
 > **New in 1.1.4:** multi-lockfile and monorepo Packages, opt-in OSV.dev vulnerability alerts, and a tabbed Settings page. See the [changelog](CHANGELOG.md#114-2026-11-23).
 >
@@ -64,7 +68,7 @@ It runs as **one Worker in your own Cloudflare account**. Every hour it reads yo
 
 | | Ambersight tells you when… |
 | --- | --- |
-| **Free plan limits** | you are on track to hit today's 100,000-request limit (Error 1027), or any other daily limit: D1 rows, KV reads and writes, Durable Objects, Queues, Workflows, Workers AI. And roughly when. |
+| **Free plan limits** | you are on track to hit today's 100,000-request limit (Error 1027), or any other daily limit: D1 rows, KV reads and writes, Durable Object requests, duration and rows, Queues, Workflows, Workers AI. And roughly when. |
 | **Storage caps** | a D1 database nears 500 MB (Free) or its 10 GB hard cap (Paid), or KV, R2 or Durable Object storage nears the account limit. |
 | **Runaway usage** | requests, CPU time, subrequests, D1, KV, R2, Queues or Durable Objects jump to 5x their usual hourly level, or a brand-new Worker bursts. On Workers Paid this is the alert that saves money: Cloudflare's spending limit covers only requests and CPU time and is not an exact maximum. |
 | **Idle loops** | Durable Objects, a queue or a database stay busy for hours while the Workers using them get almost no requests: an alarm or retry loop. |
@@ -90,13 +94,15 @@ This is what a finding looks like (demo fleet):
 > 6.2% of requests failed in the last 24 hours. It started right after a deploy.<br>
 > *Compare the deploy of 2026-11-09 22:14 UTC with the one before it, or roll back. Open the Worker in Workers Observability and look at the most frequent exception.*
 
-Every finding comes with the evidence, a suggested fix, a link to the Cloudflare docs and an **Explain in plain words** section with step-by-step instructions. Findings from the same check are grouped, so fourteen Workers with public preview URLs are one row with one fix, not fourteen. Critical and warning come first; info-level housekeeping stays folded away. Acknowledge or snooze one finding or a whole group, or stop a check you don't care about. **Export .md** saves a group as a Markdown checklist.
+Every finding comes with the evidence, a suggested fix, a link to the Cloudflare docs and an **Explain in plain words** section with step-by-step instructions. Findings from the same check are grouped, so fourteen Workers with public preview URLs are one row with one fix, not fourteen. Critical and warning come first; info-level housekeeping stays folded away. Acknowledge or snooze one finding or a whole group, or stop a check you don't care about. **Export .md** saves a group as a Markdown checklist, and **Copy findings** puts them on the clipboard as text for an AI assistant or a ticket.
 
 **Analytics and history.** A page per Worker with traffic, errors, CPU and wall time, limit hits, cron runs and every deploy's before and after, over 24 hours to 12 months. An Analytics page with trends, the bill per month, daily limits and storage growth with the date each cap is reached, time to resolve and which checks are only noise. A findings inbox with each finding's history. Daily history is kept for 13 months, built from the data each scan already reads: no extra API calls. Everything exports as CSV, and a read-only API token serves it as JSON ([docs/api.md](docs/api.md)). Each token reads only the accounts you choose for it, and who deployed or changed something only if you tick that too.
 
 Also included: several accounts in one install with an "All accounts" view, groups and tags, per-Worker thresholds, include and exclude rules, a daily, weekly or monthly digest in your time zone (with a client digest per account), a printable client report, quiet hours, and a **Self-cost** panel that shows exactly what Ambersight itself uses.
 
 **Optional and free**, each off until you uncomment it in `wrangler.jsonc`: a scan queue that scans every account on time, a plain-language digest summary from Workers AI, and Cloudflare Turnstile on the sign-in page. See [configuration.md](docs/configuration.md#optional-bindings).
+
+**Ask an AI assistant**: a read-only [MCP server](docs/mcp.md) lets Claude Code, Cursor and others answer *"which Worker needs attention, and why?"* with the same API tokens. It cannot change anything.
 
 **Packages (opt-in)**: map a Worker to its GitHub repository and Ambersight shows each direct npm dependency as *locked version → latest* (with optional OSV.dev vulnerability checks — no API key needed), raising a finding when a runtime dependency falls a major version behind or has a known advisory. It needs a separate read-only `GITHUB_TOKEN` and is the only feature that reads your source code (lockfiles only: npm, pnpm, Yarn or Bun). See [checks.md](docs/checks.md#packages).
 
@@ -149,7 +155,7 @@ You need a Cloudflare account (the free plan is fine). Pick one way.
 | [**A. Deploy button**](#a-deploy-button) | Most people. No terminal. Updates deploy on every push to your copy. | 5 minutes |
 | [**B. Terminal**](#b-terminal) | Developers who use Wrangler and want the config in their own repo. | 5 minutes |
 
-Both start with the same step.
+Both start with the same two steps.
 
 ### Step 1: Create a read-only API token
 
@@ -173,12 +179,32 @@ The form opens with the token set to **All accounts** and **All zones**. If you 
 | Zone | SSL and Certificates, DNS | Read | Certificate and dangling-DNS checks |
 | Account | Notifications | Read | Optional: Cloudflare's own notifications on the timeline. Not in the pre-filled link (it has no short key); add it by hand. |
 | Account | Billing | Read | Detecting Free or Paid automatically. Without it, Ambersight uses `PLAN` from `wrangler.jsonc`; you can also set the plan in **Settings › General**. |
-| Account | Access: Apps and Policies | Read | Optional: the Access coverage check (off by default). Not in the pre-filled link; add it by hand if you turn the check on. |
+| Account | Access: Apps and Policies | Read | Optional: lets Ambersight see which Workers and previews are behind Cloudflare Access. Without it, a preview you protected is still reported as public. Not in the pre-filled link; add it by hand if you use Access. |
 | Account | Workers CI | Read | Optional: lets **Settings › npm Packages** suggest the repository and folder Cloudflare builds each Worker from, instead of guessing from its name. Not in the pre-filled link; add it by hand if you use the Packages check. |
 | User | API Tokens | Read | Letting the setup wizard and the daily check read the token's own permissions |
 
 Do not add any **Edit** permission. If the token can see several accounts, the setup wizard lets you tick the ones to watch. To fix the choice in config instead, set `CF_ACCOUNT_ID` in `wrangler.jsonc` under `vars` (comma-separated for several).
 </details>
+
+### Step 2: Choose where the database runs
+
+Ambersight keeps everything in one D1 database. It runs in one region, it **cannot be moved later** without copying the data, and every page waits for the trip there and back: about 0.2 seconds between Europe and the west coast of the United States, very little within a region. Choose the region closest to **the people who open the dashboard**. Where your Workers and their visitors are does not matter.
+
+| Region | Location hint | Choose it if you are in |
+| --- | --- | --- |
+| Western Europe | `weur` | Western or central Europe, Africa |
+| Eastern Europe | `eeur` | Eastern Europe, the Middle East |
+| Eastern North America | `enam` | The east or middle of North America, South America |
+| Western North America | `wnam` | The west of North America |
+| Asia-Pacific | `apac` | Asia |
+| Oceania | `oc` | Australia, New Zealand |
+
+D1 does not run in South America, Africa or the Middle East; the table gives them the region to try.
+
+- **Terminal:** put the hint in the `d1 create` command [below](#b-terminal).
+- **Deploy button:** Cloudflare creates the database for you and may place it on another continent. The first screen after you sign in tells you where it runs and how far that is from you. If it is far, change it there and then, while it is empty: the screen shows how.
+
+More in [configuration.md](docs/configuration.md#where-the-database-runs), including how to keep the data in the EU and how to move an install that already has data.
 
 ### A. Deploy button
 
@@ -195,7 +221,7 @@ Do not add any **Edit** permission. If the token can see several accounts, the s
    | `ADMIN_PASSPHRASE` | A passphrase of at least 12 characters. You sign in with it the first time; once you add a passkey it is only for recovery. Put it in your password manager. |
 
 4. Click **Deploy**. Cloudflare copies the repository into your account, creates the D1 database, applies the migrations and deploys the Worker.
-5. When it finishes, open the link on the deploy page (`https://ambersight.<your-subdomain>.workers.dev`), sign in, and follow the three setup steps. The first scan starts on its own and then runs every hour.
+5. When it finishes, open the link on the deploy page (`https://ambersight.<your-subdomain>.workers.dev`), sign in, and follow the three setup steps. The first one also checks [where the database runs](#step-2-choose-where-the-database-runs). The first scan starts on its own and then runs every hour.
 
 Your copy is connected to **Workers Builds**, so every commit you push to it deploys automatically. To change `wrangler.jsonc` (for example to turn on e-mail), edit the file on GitHub and commit. Whoever can push to that branch can run code with all of Ambersight's secrets, so protect it: see [Updating](#updating).
 
@@ -209,7 +235,10 @@ cd ambersight
 npm ci
 npx wrangler login
 
-# First deploy: builds the dashboard and creates the D1 database for you
+# Create the database near you: weur, eeur, enam, wnam, apac or oc (see step 2)
+npx wrangler d1 create ambersight --location=weur --binding=DB
+
+# First deploy
 npm run build
 npx wrangler deploy
 
@@ -223,7 +252,7 @@ npx wrangler secret put ADMIN_PASSPHRASE
 
 Wrangler prints your dashboard URL at the end of the deploy. Open it, sign in and follow the setup steps.
 
-On the first deploy, Wrangler creates the `ambersight` D1 database and writes its ID into `wrangler.jsonc`. Commit that change if you keep your own repository. From then on, a single command builds, migrates and deploys:
+`wrangler d1 create` writes the database's ID into `wrangler.jsonc`. Commit that change if you keep your own repository. Without that command, the first deploy creates the database itself, close to the computer it runs on. From then on, a single command builds, migrates and deploys:
 
 ```bash
 npm run deploy
@@ -341,7 +370,7 @@ No. Ambersight reads what Cloudflare already records: the Workers API, the Graph
 <details>
 <summary><b>Does any of my data leave my Cloudflare account?</b></summary>
 
-No, apart from what you set up yourself. Ambersight talks only to `api.cloudflare.com` and, for the optional update notice, to `api.github.com` to read the latest release number (no account data is sent). Two more hosts are contacted only if you turn them on: Cloudflare's public status page `www.cloudflarestatus.com` (the incidents check, off by default) and `challenges.cloudflare.com` (Turnstile on the sign-in page). Alerts go only to the e-mail address and webhook you configure. There is no telemetry.
+No, apart from what you set up yourself. Ambersight talks only to `api.cloudflare.com` and, for the optional update notice, to `api.github.com` to read the latest release number (no account data is sent). Two more hosts are contacted only if you turn them on: Cloudflare's public status page `www.cloudflarestatus.com` (the incidents check, off by default) and `challenges.cloudflare.com` (Turnstile on the sign-in page). Alerts go only to the e-mail address and webhook you configure. If you give an AI assistant an API token and connect it to the [MCP server](docs/mcp.md), what it reads goes to the company that runs that assistant. There is no telemetry.
 </details>
 
 <details>
@@ -424,9 +453,11 @@ No. It is an independent open-source project built on Cloudflare's public APIs. 
 
 ## Documentation
 
-- [Checks](docs/checks.md): all 92 checks, with thresholds, IDs and fixes
+- [Checks](docs/checks.md): all 95 checks, with thresholds, IDs and fixes
 - [How it works](docs/how-it-works.md): what one scan does, what it stores and how it stays inside the free plan
 - [Alerts](docs/alerts.md): channels, defaults, the digest and message formats
+- [Ask an AI assistant](docs/mcp.md): connect Claude Code, Cursor and others over MCP
+- [Read-only API](docs/api.md): tokens, routes and examples
 - [Configuration](docs/configuration.md): `wrangler.jsonc`, secrets and every `config.json` field
 - [Troubleshooting](docs/troubleshooting.md): scan warnings, token errors, e-mail that does not arrive
 - [Changelog](CHANGELOG.md)

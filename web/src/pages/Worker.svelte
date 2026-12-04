@@ -6,11 +6,13 @@
   import { quoted } from '../../../src/shared/findings';
   import type { MetricTotals, Range, WorkerDetail } from '../../../src/shared/types';
   import Chart, { bucketLabel } from '../components/Chart.svelte';
+  import CopyButton from '../components/CopyButton.svelte';
   import FindingRow from '../components/FindingRow.svelte';
   import Icon from '../components/Icon.svelte';
   import RangePicker from '../components/RangePicker.svelte';
   import Stat from '../components/Stat.svelte';
   import { api, ApiError, change, compact, ms, num, pct, timeAgo, usd } from '../lib/api';
+  import { findingsText, packagesText } from '../lib/copyText';
   import { RANGE_LABEL, rangeParam, setParam } from '../lib/route';
 
   let { name, params, account, onUnauthorized, onAcknowledge, onSnooze, onRestore }: {
@@ -18,9 +20,10 @@
     params: URLSearchParams;
     account: string | null;
     onUnauthorized: () => void;
-    onAcknowledge: (id: string) => Promise<void>;
-    onSnooze: (id: string, days: 7 | 30 | 90) => Promise<void>;
-    onRestore: (id: string) => Promise<void>;
+    /** True when the change went through. A failure is reported by the caller. */
+    onAcknowledge: (id: string) => Promise<boolean>;
+    onSnooze: (id: string, days: 7 | 30 | 90) => Promise<boolean>;
+    onRestore: (id: string) => Promise<boolean>;
   } = $props();
 
   // The URL sets the starting range; the picker changes it from then on.
@@ -35,6 +38,7 @@
     const mine = ++seq;
     loading = true;
     error = '';
+    data = api.worker.seen(name, range, account ?? undefined) ?? untrack(() => data);
     try {
       const d = await api.worker(name, range, account ?? undefined);
       if (mine !== seq) return;
@@ -55,9 +59,8 @@
     range = r;
     setParam('range', r);
   }
-  async function act(p: Promise<void>) {
-    await p;
-    await load();
+  async function act(p: Promise<boolean>) {
+    if (await p) await load();
   }
 
   const rate = (t: MetricTotals) => (t.requests ? t.errors / t.requests : 0);
@@ -94,7 +97,7 @@
       || (GAP_RANK[a.gap] ?? 4) - (GAP_RANK[b.gap] ?? 4)
       || a.name.localeCompare(b.name));
     const shown = showAllPackages ? sorted : sorted.filter((p) => BEHIND_GAPS.has(p.gap) || (p.advisories?.length ?? 0) > 0);
-    return { total: pkgs.length, compared: pkgs.filter((p) => p.compared).length, behind: behind.length, vulnerable: vulnerable.length, shown };
+    return { total: pkgs.length, compared: pkgs.filter((p) => p.compared).length, behind: behind.length, vulnerable: vulnerable.length, all: sorted, shown };
   });
 </script>
 
@@ -253,7 +256,10 @@
     </article>
 
     <article class="card">
-      <div class="section-head pad"><h2>Findings <span class="count">{open.length}</span></h2></div>
+      <div class="section-head pad">
+        <h2>Findings <span class="count">{open.length}</span></h2>
+        {#if open.length}<CopyButton text={() => findingsText(open)} title="Copy these findings as text, to paste into an AI assistant or a ticket" label="Copy findings" />{/if}
+      </div>
       {#if open.length}
         <ul class="list">
           {#each open as f (f.id)}
@@ -292,6 +298,9 @@
               <label class="pkg-toggle"><input type="checkbox" bind:checked={showAllPackages} /><span>Show up-to-date</span></label>
             {/if}
             <a class="pkg-all" href="#/packages">All packages</a>
+            {#if !data.packages.error && pkgStats.total > 0}
+              <CopyButton text={() => packagesText([{ name, ...data!.packages!, packages: pkgStats.all }])} title="Copy all packages of this Worker with their status, up to date or not" />
+            {/if}
           </div>
         </div>
         {#if data.packages.error}

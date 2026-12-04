@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseConfig, type PackageRepo } from '../src/shared/config';
 import type { BuildSource } from '../src/shared/types';
-import { guessRepoByName, mappingFrom, mappingProblem, suggestFor } from '../web/src/lib/repoMatch';
+import { guessRepoByName, mappingFrom, mappingProblem, mappingUnconfirmed, readableName, suggestFor } from '../web/src/lib/repoMatch';
 
 // One monorepo that deploys three Workers, next to older repositories whose names look like them.
 const REPOS = ['acme/api', 'acme/blog', 'acme/docs-web', 'acme/shop', 'acme/sites'];
@@ -92,6 +92,60 @@ describe('mappingProblem', () => {
     expect(mappingProblem({ repo: 'acme/shop' }, { provider: 'gitlab', repo: '', rootDir: '' })).toBeNull();
     // A build at the repository root says nothing about a workspace someone set by hand.
     expect(mappingProblem({ repo: 'acme/api', workspace: 'packages/api' }, github('acme/api'))).toBeNull();
+  });
+});
+
+describe('a GitHub owner that was renamed', () => {
+  // Cloudflare still reports the name from when the Worker was connected. GitHub only redirects it.
+  const old = github('acme-old/sites', 'sites/shop');
+
+  it('finds the repository under the name that can be read', () => {
+    expect(readableName('acme-old/sites', REPOS)).toBe('acme/sites');
+    expect(readableName('ACME/Sites', REPOS)).toBe('ACME/Sites');
+    expect(readableName('acme-old/gone', REPOS)).toBe('acme-old/gone');
+    // Two of that name: which one it is cannot be told.
+    expect(readableName('acme-old/sites', [...REPOS, 'other/sites'])).toBe('acme-old/sites');
+    expect(readableName('acme-old/sites', [])).toBe('acme-old/sites');
+  });
+
+  it('does not call a right mapping wrong', () => {
+    expect(mappingProblem({ repo: 'acme/sites', lockfile: 'pnpm', workspace: 'sites/shop' }, old, REPOS)).toBeNull();
+    expect(mappingProblem({ repo: 'acme/api' }, github('acme-old/api'), REPOS)).toBeNull();
+  });
+
+  it('still reports another repository or folder, under the name that can be read', () => {
+    expect(mappingProblem({ repo: 'acme/shop' }, old, REPOS)).toEqual({ kind: 'repo', source: { ...github('acme/sites', 'sites/shop'), reported: 'acme-old/sites' } });
+    expect(mappingProblem({ repo: 'acme/sites' }, old, REPOS)).toMatchObject({ kind: 'folder' });
+    expect(mappingProblem({ repo: 'acme/shop' }, github('acme-old/gone'), REPOS)).toMatchObject({ kind: 'repo', source: { repo: 'acme-old/gone' } });
+  });
+
+  it('suggests the readable name as something to check, and says what Cloudflare reports', () => {
+    expect(suggestFor('shop-web', old, REPOS)).toEqual({ from: 'renamed', repo: 'acme/sites', rootDir: 'sites/shop', reported: 'acme-old/sites' });
+  });
+
+  it('never calls the repository Cloudflare names wrong, because the list of readable ones is cut short', () => {
+    // GitHub lists the 100 updated last. A client's repository is not among them, and one of its name is.
+    const client = github('client-org/website');
+    const listed = [...REPOS, 'acme/website'];
+    expect(mappingProblem({ repo: 'client-org/website' }, client, listed)).toBeNull();
+    expect(mappingProblem({ repo: 'Client-Org/Website' }, github('client-org/website', 'apps/site'), listed)).toEqual({ kind: 'folder', source: github('client-org/website', 'apps/site') });
+    expect(suggestFor('shop', client, listed)).toMatchObject({ from: 'renamed', reported: 'client-org/website' });
+  });
+});
+
+describe('mappingUnconfirmed', () => {
+  it('is for a mapping that neither Cloudflare nor the name supports', () => {
+    // What an older version saved for a Worker of a monorepo that is deployed with Wrangler.
+    expect(mappingUnconfirmed('shop-web', { repo: 'acme/shop' }, undefined)).toBe(true);
+    expect(mappingUnconfirmed('shop-web', { repo: 'acme/shop' }, SOURCES['shop-web'])).toBe(false);
+    expect(mappingUnconfirmed('docs-web', { repo: 'acme/docs-web' }, undefined)).toBe(false);
+    expect(mappingUnconfirmed('api-staging', { repo: 'acme/api' }, undefined)).toBe(false);
+  });
+
+  it('leaves a mapping with a folder someone set alone, and a row that is still empty', () => {
+    expect(mappingUnconfirmed('shop-web', { repo: 'acme/sites', workspace: 'sites/shop' }, undefined)).toBe(false);
+    expect(mappingUnconfirmed('shop-web', { repo: 'acme/apps', dir: 'shop' }, undefined)).toBe(false);
+    expect(mappingUnconfirmed('shop-web', { repo: ' ' }, undefined)).toBe(false);
   });
 });
 

@@ -9,7 +9,7 @@ import { FREE_DAILY, STORAGE_LIMITS, type QuotaMetric, type StorageKind } from '
 import type { CostEstimate, PagesSummary, QuotaStatus, StorageStatus } from '../shared/types';
 import { FREE_DAILY_REQUESTS, projectLimitTime } from './checks';
 import { estimate, monthlyCost } from './cost';
-import { configFrom, getAccountState, getSettings, isoHour, planFrom, utcMidnight, type AccountRow } from './db';
+import { accountStateQuery, configFrom, getSettings, isoHour, planFrom, settingsFrom, utcMidnight, type AccountRow, type Preloaded, type Settings } from './db';
 import type { Env } from './env';
 import { updateNotice } from './scan';
 import { activeAccounts } from './scheduler';
@@ -54,8 +54,8 @@ export const accountLabel = (a: Pick<AccountRow, 'id' | 'name'>, config: ReturnT
  * name, the first watched account. Null before setup. A failed read throws: it says nothing about
  * which accounts are watched, and an empty answer would be taken for "unknown" and could be cached.
  */
-export async function pickAccount(env: Env, requested?: string | null): Promise<{ account: AccountRow | null; accounts: AccountRow[] }> {
-  const accounts = await activeAccounts(env);
+export async function pickAccount(env: Env, requested?: string | null, known?: Preloaded): Promise<{ account: AccountRow | null; accounts: AccountRow[] }> {
+  const accounts = await activeAccounts(env, undefined, { known: known?.accounts });
   return { account: (requested ? accounts.find((a) => a.id === requested) : accounts[0]) ?? null, accounts };
 }
 
@@ -65,13 +65,12 @@ export const coarseOverview = (o: Overview): Overview => ({ ...o, scanHealth: { 
 export const coarseAccounts = (list: AccountSummary[]): AccountSummary[] => list.map((a) => ({ ...a, lastError: a.lastError ? SCAN_FAILED : null }));
 export const coarseSelfCost = (c: SelfCost): SelfCost => ({ ...c, lastScan: { ...c.lastScan, warnings: c.lastScan.warnings.length ? ['The last scan reported warnings.'] : [] } });
 
-export async function buildOverview(env: Env, requested?: string | null, now = new Date()): Promise<Overview> {
+export async function buildOverview(env: Env, requested?: string | null, now = new Date(), known?: Preloaded): Promise<Overview> {
   const db = env.DB;
-  const global = await getSettings(db);
+  const global = known?.settings ?? (await getSettings(db));
   const config = configFrom(global);
-  const { account: acct, accounts } = await pickAccount(env, requested);
+  const { account: acct, accounts } = await pickAccount(env, requested, known);
   const A = acct?.id ?? '';
-  const settings = A ? await getAccountState(db, A) : {};
   const plan = planFrom(config, acct?.detected_plan, env.PLAN, A);
   const midnight = isoHour(utcMidnight(now));
   const dayAgo = isoHour(new Date(now.getTime() - DAY));
@@ -82,7 +81,7 @@ export async function buildOverview(env: Env, requested?: string | null, now = n
   // day (weekly sparkline and per-Worker cost). Queries a view does not need read nothing.
   const wantCost = plan === 'paid' && config.modules.cost;
   const none = db.prepare('SELECT 1 WHERE 0');
-  const [workers, hourly, daily, findings, entries, quotaToday, quotaMonth, storageR, resNames, pagesR] = await db.batch([
+  const [workers, hourly, daily, findings, entries, quotaToday, quotaMonth, storageR, resNames, pagesR, stateR] = await db.batch([
     db.prepare('SELECT name, deployed_on, modified_on, handlers, tags, workers_dev FROM workers WHERE account = ?1 ORDER BY name').bind(A),
     db.prepare('SELECT script, hour, requests, errors FROM metrics_hourly WHERE account = ?1 AND hour >= ?2').bind(A, dayAgo),
     db.prepare(
@@ -98,7 +97,9 @@ export async function buildOverview(env: Env, requested?: string | null, now = n
     db.prepare('SELECT kind, id, bytes FROM storage_sizes WHERE account = ?1').bind(A),
     db.prepare(`SELECT kind, id, name FROM resources WHERE account = ?1 AND kind IN ('d1','kv','r2')`).bind(A),
     config.modules.pages ? db.prepare(`SELECT id, script, extra FROM resources WHERE account = ?1 AND kind = 'pages' ORDER BY id`).bind(A) : none,
+    accountStateQuery(db, A),
   ]);
+  const settings = settingsFrom(stateR.results);
   const usedToday = Object.fromEntries((quotaToday.results as { metric: QuotaMetric; v: number }[]).map((r) => [r.metric, r.v]));
   const quotas: QuotaStatus[] = plan === 'free'
     ? FREE_DAILY.filter((q) => (usedToday[q.metric] ?? 0) > 0).map((q) => ({
@@ -134,6 +135,7 @@ export async function buildOverview(env: Env, requested?: string | null, now = n
       firstHour,
     );
     cost.budget = config.accounts[A]?.budgetUsd ?? null;
+    cost.doDurationMissing = settings.do_usage_missing === '1';
   }
 
   type W = { name: string; deployed_on: string | null; modified_on: string | null; handlers: string | null; tags: string | null; workers_dev: number | null };
@@ -288,26 +290,32 @@ function perWorkerWeek(rows: { script: string; requests: number; cpu: number | n
   return [...by.values()].map((w) => ({ name: w.name, requests: w.requests * scale, cpuMs: w.cpuMs * scale }));
 }
 
-/** M8: every deployment across the fleet, newest first, with correlated findings marked. */
-export async function buildTimeline(env: Env, account: string, days = 14): Promise<TimelineEntry[]> {
+/**
+ * M8: every deployment across the fleet, newest first, with correlated findings marked. With `worker`,
+ * only that Worker's deploys and audit entries, however busy the rest of the account is.
+ */
+export async function buildTimeline(env: Env, account: string, days = 14, worker: string | null = null, loaded?: Settings): Promise<TimelineEntry[]> {
   const db = env.DB;
-  const settings = await getSettings(db);
+  const settings = loaded ?? (await getSettings(db));
   const config = configFrom(settings);
   const since = new Date(Date.now() - days * DAY).toISOString();
   const [deps, workers, findings, alerts, audit, incidents, pagesR] = await db.batch([
-    db.prepare('SELECT script, id, created_on, author, message, source FROM deployments WHERE account = ?1 AND created_on >= ?2 ORDER BY created_on DESC LIMIT 300').bind(account, since),
+    db.prepare('SELECT script, id, created_on, author, message, source FROM deployments WHERE account = ?1 AND created_on >= ?2 AND (?3 IS NULL OR script = ?3) ORDER BY created_on DESC LIMIT 300').bind(account, since, worker),
     db.prepare('SELECT name, tags FROM workers WHERE account = ?1').bind(account),
     db.prepare(`SELECT code, evidence FROM findings WHERE account = ?1 AND status <> 'resolved' AND evidence LIKE '%deployId%'`).bind(account),
     db.prepare('SELECT id, sent, alert_type, name, description FROM cf_alerts WHERE account = ?1 AND sent >= ?2 ORDER BY sent DESC LIMIT 100').bind(account, since),
     db.prepare(
       `SELECT id, at, actor, action, description, product, resource_type, resource_id FROM audit_events
-       WHERE account = ?1 AND at >= ?2 ORDER BY at DESC LIMIT 300`,
-    ).bind(account, since),
+       WHERE account = ?1 AND at >= ?2 AND (?3 IS NULL OR resource_id = ?3) ORDER BY at DESC LIMIT 300`,
+    ).bind(account, since, worker),
     db.prepare('SELECT id, name, impact, status, created_at, resolved_at, url FROM cf_incidents WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT 50').bind(since),
     db.prepare(`SELECT id, extra FROM resources WHERE account = ?1 AND kind = 'pages'`).bind(account),
   ]);
   type Audit = { id: string; at: string; actor: string | null; action: string | null; description: string | null; product: string | null; resource_type: string | null; resource_id: string | null };
-  const auditRows = audit.results as Audit[];
+  // An audit entry can be about a person too. A name that is no Worker here finds none, so that a
+  // guessed address or member id is not confirmed by the time of its entry.
+  const known = !worker || (workers.results as { name: string }[]).some((w) => w.name === worker);
+  const auditRows = known ? (audit.results as Audit[]) : [];
   // With recording off nothing is shown, even while the stored names are still being erased.
   const recorded = config.recordAttribution;
   const tags = new Map((workers.results as { name: string; tags: string | null }[]).map((w) => [w.name, w.tags ? (JSON.parse(w.tags) as string[]) : []]));
@@ -400,12 +408,13 @@ function auditActor(rows: { at: string; actor: string | null; resource_id: strin
 
 export async function buildSelfCost(env: Env, account: string): Promise<SelfCost> {
   const db = env.DB;
-  const settings = await getAccountState(db, account);
-  const { results } = await db
+  const [stateR, usageR] = await db.batch([
+    accountStateQuery(db, account),
     // Oldest first: the panel reads the last day as today and draws the bars left to right.
-    .prepare('SELECT * FROM usage_daily WHERE day >= ?1 ORDER BY day')
-    .bind(new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10))
-    .all<{ day: string; cron_runs: number; api_requests: number; subrequests: number; rows_read: number; rows_written: number }>();
+    db.prepare('SELECT * FROM usage_daily WHERE day >= ?1 ORDER BY day').bind(new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10)),
+  ]);
+  const settings = settingsFrom(stateR.results);
+  const results = usageR.results as { day: string; cron_runs: number; api_requests: number; subrequests: number; rows_read: number; rows_written: number }[];
   return {
     days: results.map((r) => ({ day: r.day, cronRuns: r.cron_runs, apiRequests: r.api_requests, subrequests: r.subrequests, rowsRead: r.rows_read, rowsWritten: r.rows_written })),
     lastScan: {
@@ -419,10 +428,10 @@ export async function buildSelfCost(env: Env, account: string): Promise<SelfCost
 }
 
 /** The "All accounts" view: one row per watched account. */
-export async function buildAccounts(env: Env, now = new Date()): Promise<AccountSummary[]> {
+export async function buildAccounts(env: Env, now = new Date(), known?: Preloaded): Promise<AccountSummary[]> {
   const db = env.DB;
-  const config = configFrom(await getSettings(db));
-  const accounts = await activeAccounts(env, now);
+  const config = configFrom(known?.settings ?? (await getSettings(db)));
+  const accounts = await activeAccounts(env, now, { known: known?.accounts });
   const ids = JSON.stringify(accounts.map((a) => a.id));
   const [counts, today, state, workers] = await db.batch([
     db.prepare(

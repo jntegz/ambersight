@@ -1,6 +1,7 @@
 <!-- Deploy timeline: every deploy, newest first, grouped by day; deploys followed by a new finding are flagged. -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { quoted } from '../../../src/shared/findings';
   import type { TimelineEntry } from '../../../src/shared/types';
   import GroupFilter from '../components/GroupFilter.svelte';
@@ -21,16 +22,25 @@
   let error = $state('');
   let loading = $state(false);
 
+  // Only the latest request may set the page: a slow answer for another account or period is dropped.
+  let seq = 0;
+  let shownFor: string | null = null;
   async function load(d: number, acct: string | null) {
+    const mine = ++seq;
     loading = true;
     error = '';
+    // Another period may replace the entries when it arrives. Another account's must not stay until then.
+    entries = api.timeline.seen(d, acct ?? undefined) ?? (acct === shownFor ? untrack(() => entries) : null);
+    shownFor = acct;
     try {
-      entries = await api.timeline(d, acct ?? undefined);
+      const list = await api.timeline(d, acct ?? undefined);
+      if (mine === seq) entries = list;
     } catch (e) {
+      if (mine !== seq) return;
       if ((e as { status?: number }).status === 401) onUnauthorized();
       else error = (e as Error).message;
     } finally {
-      loading = false;
+      if (mine === seq) loading = false;
     }
   }
   $effect(() => {

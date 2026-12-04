@@ -231,16 +231,39 @@ export interface SessionInfo {
   createdAt: number;
 }
 
-export async function readSession(env: Env, cookieHeader: string | null): Promise<SessionInfo | null> {
+export const readSession = async (env: Env, cookieHeader: string | null): Promise<SessionInfo | null> => (await readSessionWith(env, cookieHeader, () => [])).session;
+
+/**
+ * The session behind a cookie, and the answers to `more` from the same round trip to D1. `live` says
+ * which session the cookie names and what time it is; it is null when the cookie cannot name one.
+ * The other statements run whether or not the session turns out to be valid: one that reads what
+ * only a session may see starts from its row (see onlyForSession), and its answer must not be used
+ * when `session` is null.
+ */
+export async function readSessionWith(
+  env: Env, cookieHeader: string | null, more: (live: { digest: string; now: string } | null) => D1PreparedStatement[],
+): Promise<{ session: SessionInfo | null; results: D1Result[] }> {
   const id = readCookie(cookieHeader, COOKIE);
-  if (!id || !/^[a-f0-9]{64}$/.test(id)) return null;
+  if (!id || !/^[a-f0-9]{64}$/.test(id)) {
+    const statements = more(null);
+    return { session: null, results: statements.length ? await env.DB.batch(statements) : [] };
+  }
   const digest = await sessionKey(id);
-  const row = await env.DB.prepare(`SELECT cred, method, passkey, created_at, ${CREDENTIAL_COLUMNS} FROM sessions WHERE id = ?1 AND expires_at > ?2`)
-    .bind(digest, new Date().toISOString())
-    .first<CredentialSettings & { cred: string; method: SessionMethod; passkey: string | null; created_at: number }>();
-  if (!row || row.cred !== (await credentialGeneration(env, row))) return null;
-  return { id, digest, method: row.method, passkey: row.passkey, createdAt: row.created_at };
+  const now = new Date().toISOString();
+  const [own, ...results] = await env.DB.batch([
+    env.DB.prepare(`SELECT cred, method, passkey, created_at, ${CREDENTIAL_COLUMNS} FROM sessions WHERE id = ?1 AND expires_at > ?2`).bind(digest, now),
+    ...more({ digest, now }),
+  ]);
+  const row = (own.results as (CredentialSettings & { cred: string; method: SessionMethod; passkey: string | null; created_at: number })[])[0];
+  if (!row || row.cred !== (await credentialGeneration(env, row))) return { session: null, results };
+  return { session: { id, digest, method: row.method, passkey: row.passkey, createdAt: row.created_at }, results };
 }
+
+/**
+ * A FROM clause that reads `table` (as t) only for a stored, unexpired session: ?1 its digest, ?2 the
+ * time. CROSS JOIN keeps the session first, so an invented cookie makes D1 read no row of the table.
+ */
+export const onlyForSession = (table: string) => `FROM sessions AS live CROSS JOIN ${table} AS t WHERE live.id = ?1 AND live.expires_at > ?2`;
 
 export const hasSession = async (env: Env, cookieHeader: string | null): Promise<boolean> => (await readSession(env, cookieHeader)) !== null;
 
@@ -267,7 +290,9 @@ export async function newSession(db: D1Database, opts: { generation: string; met
 }
 
 /** Whether any passkey exists. Any at all turns passphrase sign-in off (see the top of this file). One row at most is read. */
-export const hasPasskeys = async (db: D1Database): Promise<boolean> => Boolean(await db.prepare('SELECT 1 AS found FROM passkeys LIMIT 1').first('found'));
+export const hasPasskeys = async (db: D1Database): Promise<boolean> => Boolean(await passkeysQuery(db).first('found'));
+/** The same read as a statement, for a batch: one row if any passkey exists. */
+export const passkeysQuery = (db: D1Database) => db.prepare('SELECT 1 AS found FROM passkeys LIMIT 1');
 
 /** How many passkeys exist (at most MAX_PASSKEYS), for adding and removing them. */
 export const passkeyCount = async (db: D1Database): Promise<number> =>

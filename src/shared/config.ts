@@ -144,7 +144,9 @@ export interface AccountSettings {
 }
 
 /** A small instruct model on the Workers AI free allocation. */
-export const DEFAULT_AI_MODEL = '@cf/meta/llama-3.2-3b-instruct';
+export const DEFAULT_AI_MODEL = '@cf/ibm-granite/granite-4.0-h-micro';
+/** Earlier defaults that Cloudflare retired (llama-3.2-3b on 2026-11-20). A saved one becomes the current default. */
+const RETIRED_DEFAULT_AI_MODELS = ['@cf/meta/llama-3.2-3b-instruct'];
 const AI_MODEL = /^@cf\/[\w.-]+\/[\w.-]+$/;
 
 export const DEFAULT_THRESHOLDS: Thresholds = {
@@ -318,7 +320,7 @@ export function parseConfig(input: unknown): Config {
   const dg = { ...d.digest, ...(isObj(v.digest) ? v.digest : {}) } as Record<string, unknown>;
   if (!['daily', 'weekly', 'monthly', 'off'].includes(dg.frequency as string)) throw new ConfigError('digest.frequency must be daily, weekly, monthly or off.');
   if (typeof dg.aiSummary !== 'boolean') throw new ConfigError('digest.aiSummary must be true or false.');
-  if (typeof dg.aiModel !== 'string' || !AI_MODEL.test(dg.aiModel)) throw new ConfigError('digest.aiModel must be a Workers AI model ID such as @cf/meta/llama-3.2-3b-instruct.');
+  if (typeof dg.aiModel !== 'string' || !AI_MODEL.test(dg.aiModel)) throw new ConfigError(`digest.aiModel must be a Workers AI model ID such as ${DEFAULT_AI_MODEL}.`);
   const groupRecipients: Record<string, string[]> = {};
   if (!isObj(dg.groupRecipients)) throw new ConfigError('digest.groupRecipients must be an object.');
   for (const [g, list] of Object.entries(dg.groupRecipients)) {
@@ -408,7 +410,7 @@ export function parseConfig(input: unknown): Config {
       hour: Math.round(num(dg.hour, [0, 23], 'digest.hour')),
       groupRecipients,
       aiSummary: dg.aiSummary as boolean,
-      aiModel: dg.aiModel as string,
+      aiModel: RETIRED_DEFAULT_AI_MODELS.includes(dg.aiModel) ? DEFAULT_AI_MODEL : dg.aiModel,
     },
     timeZone: v.timeZone,
     retentionDays: Math.round(num(v.retentionDays, [7, 90], 'retentionDays')),

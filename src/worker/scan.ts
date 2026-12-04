@@ -9,7 +9,7 @@ import { checkOf } from '../shared/findings';
 import { unexpectedPermissions } from '../shared/token';
 import type { Finding } from '../shared/types';
 import type { QuotaMetric, StorageKind } from '../shared/limits';
-import { CfClient, CronRunsTruncated, type ExceededRow, type HourlyRow, type ApiScript, type ApiWorker, type AuditEvent, type CfAlert, type CronRunRow, type D1Query, type Deployment, type InventoryItem, type QuotaRow, type ResourceOps, type ScriptSettings, type StorageSize, type Zone } from './cf';
+import { CfClient, CronRunsTruncated, type AccessApp, type ExceededRow, type HourlyRow, type ApiScript, type ApiWorker, type AuditEvent, type CfAlert, type CronRunRow, type D1Query, type Deployment, type InventoryItem, type QuotaRow, type ResourceOps, type ScriptSettings, type StorageSize, type Zone } from './cf';
 import { median, runChecks, type CheckInput, type CronStats, type HourPoint, type ResourceStats, type WorkerMeta, type WorkerStats } from './checks';
 import { countRuns } from './cron';
 import { configFrom, getAccountState, getSettings, hourFloor, isoHour, planFrom, recordUsage, setAccountState, setSettings, upsertAccount, utcMidnight, type Settings } from './db';
@@ -18,14 +18,15 @@ import { boundByMap, type InventoryFacts, type StorageKind4 } from './hygiene';
 import type { ChangeFacts } from './security';
 import { metered } from './meter';
 import { budgetFinding } from './cost';
-import { accountRetention, bumpRevision, historyRetention, installRetention, rollupDays, rollupStatements, scanRunStatement } from './history';
+import { accountRetention, bumpRevision, historyRetention, installRetention, quotaRollup, rollupDays, rollupStatements, scanRunStatement } from './history';
 import { anonymousAlert, anonymousAuditEvent, anonymousDeployment, anonymousFinding, markIfSwitchedOff, RESUMED_KEY } from './attribution';
+import { readDoUsage } from './doUsage';
 import { fetchIncidents, type Incident } from './incidents';
 import { allowedFetch } from './net';
 import { sendAlerts } from './notify';
 import { safeError, sqlShape } from './redact';
 import { isNewer, REPO, VERSION } from './version';
-import { fetchLockfile, fetchOsvBatch, LockfileError, npmLatest, packageFindings, packagesQuerySql, parseAdvisories, REPO_NOT_ALLOWED, repoAllowed, repoAllowlist, type LockedDep, type PackageRow, type RawPackageDbRow } from './packages';
+import { DETAILS_DUE, fetchLockfile, fetchOsvBatch, LockfileError, npmLatest, packageFindings, packagesQuerySql, parseAdvisories, REPO_NOT_ALLOWED, repoAllowed, repoAllowlist, type LockedDep, type PackageRow, type RawPackageDbRow } from './packages';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -221,6 +222,8 @@ export async function runScan(
   // 4. Storage and Durable Object operations, for kinds the account actually has.
   let resourceOps: ResourceOps[] = [];
   const quotaRows: QuotaRow[] = [];
+  /** How far back Durable Object usage was read, for the daily totals below. */
+  let doReadFrom: Date | null = null;
   // Storage kinds whose operations this scan read in full (not skipped for budget, not failed).
   const opsCollected = new Set<string>();
   const opsWindowFrom = hourFloor(since);
@@ -249,13 +252,23 @@ export async function runScan(
         settings.ops_checked = stamp;
       }
     }
-    // Workflows and Workers AI, only for accounts that bind them; an unavailable dataset is retried daily.
+    // Durable Object duration and rows, Workflows and Workers AI, only for accounts that bind them;
+    // a dataset the account refuses is retried daily. Each is its own request: none can fail the others.
     const extraFailed = new Set(retryFailed ? [] : (settings.quota_unavailable ?? '').split(',').filter(Boolean));
+    const failedNow: string[] = [];
+    const hasDo = known.some((k) => k.has_do);
+    if (!hasDo) settings.do_usage_missing = '';
+    else if (!extraFailed.has('do') && left() > 20) {
+      const r = await readDoUsage(cf, now, opsFrom, settings, extraFailed.has('do-rows'));
+      quotaRows.push(...r.rows);
+      failedNow.push(...r.refused);
+      doReadFrom = r.readFrom;
+      Object.assign(settings, r.state);
+    }
     const extras: [string, boolean, () => Promise<QuotaRow[]>][] = [
       ['workflows', known.some((k) => k.has_workflow), () => cf.workflowSteps(opsFrom, now)],
       ['ai', known.some((k) => k.has_ai), () => cf.aiNeurons(opsFrom, now)],
     ];
-    const failedNow: string[] = [];
     for (const [name, used, run] of extras) {
       if (!used || extraFailed.has(name) || left() <= 20) continue;
       try {
@@ -338,9 +351,18 @@ export async function runScan(
     const storageLabel = { kv: 'KV', d1: 'D1', r2: 'R2', queues: 'Queues' } as const;
     for (const k of ['kv', 'd1', 'r2', 'queues'] as const) if (!st.failed.includes(storageLabel[k])) refreshedKinds.add(k);
     if (st.failed.length) warnings.push(`Storage lists unavailable: ${st.failed.join(', ')} (add the matching Read permissions to the token).`);
-    if (config.modules.exposure && config.modules.access) {
-      await step(['access'], 'Access applications', () => cf.accessApps());
-      if (refreshedKinds.has('access')) settings.access_listed_at = stamp;
+    // Previews and workers.dev addresses behind Access are not public, so the exposure checks need
+    // this even with the Access coverage check off. The permission is optional: without it the
+    // daily try says nothing, unless that check was asked for.
+    if (config.modules.exposure) {
+      const names = new Map([...scripts.filter((s) => s.tag).map((s) => [s.tag!, s.id] as const), ...(apiWorkers ?? []).filter((w) => w.id).map((w) => [w.id!, w.name] as const)]);
+      try {
+        refreshed.push(...(await cf.accessApps(names)));
+        refreshedKinds.add('access');
+        settings.access_listed_at = stamp;
+      } catch (e) {
+        if (config.modules.access) warnings.push(`Access applications unavailable: ${(e as Error).message}`);
+      }
     }
     if (config.plan === 'auto' && !config.accounts[accountId]?.plan) {
       detectedPlan = (await cf.detectPlan()) ?? detectedPlan;
@@ -592,22 +614,25 @@ export async function runScan(
       }
       // Optional OSV.dev batch check: 1 batch request for all stale (name, version) pairs from the public registry.
       if (config.modules.packagesOsv && left() >= 1) {
-        const freshPairs = [...new Map(freshDeps.map((d) => [`${d.name}@${d.locked}`, { name: d.name, version: d.locked }])).values()];
+        const freshPairs = freshDeps.map((d) => ({ name: d.name, version: d.locked, dev: d.dev ? 1 : 0 }));
         const { results: staleOsv } = await db
           .prepare(
-            `SELECT p.name, p.version FROM (
-               SELECT name, locked AS version FROM worker_packages WHERE account = ?1 AND source = 'registry'
-               UNION SELECT json_extract(value,'$.name'), json_extract(value,'$.version') FROM json_each(?2)
+            // Once a day, or at once while the details of an advisory are still to be read. A package
+            // that is a runtime dependency of any Worker counts as one.
+            `SELECT p.name, p.version, MIN(p.dev) AS dev, a.advisories AS stored FROM (
+               SELECT name, locked AS version, dev FROM worker_packages WHERE account = ?1 AND source = 'registry'
+               UNION SELECT json_extract(value,'$.name'), json_extract(value,'$.version'), json_extract(value,'$.dev') FROM json_each(?2)
              ) AS p
              LEFT JOIN npm_advisories a ON a.name = p.name AND a.version = p.version
-             WHERE a.checked_at IS NULL OR a.checked_at < ?3
+             WHERE a.checked_at IS NULL OR a.checked_at < ?3 OR ${DETAILS_DUE}
+             GROUP BY p.name, p.version
              ORDER BY a.checked_at IS NOT NULL, a.checked_at LIMIT 200`,
           )
           .bind(accountId, JSON.stringify(freshPairs), new Date(now.getTime() - PACKAGES_MAX_AGE).toISOString())
-          .all<{ name: string; version: string }>();
+          .all<{ name: string; version: string; dev: number; stored: string | null }>();
         if (staleOsv.length) {
           try {
-            const batch = await fetchOsvBatch(staleOsv, Math.max(0, left() - 1), () => pkgCalls++);
+            const batch = await fetchOsvBatch(staleOsv.map((p) => ({ ...p, dev: p.dev === 1, stored: parseAdvisories(p.stored) })), Math.max(0, left() - 1), () => pkgCalls++);
             for (const item of batch) advisories.push({ name: item.name, version: item.version, advisories: JSON.stringify(item.advisories) });
           } catch (e) {
             warnings.push(`OSV vulnerability check unavailable: ${(e as Error).message}`);
@@ -728,24 +753,29 @@ export async function runScan(
     ).bind(A, j(fleetEvents)),
   ];
   if (lockfiles.length) {
+    // Settings can give a Worker another repository while its earlier one is being read here. Nothing is
+    // stored then, or that project's packages would be shown under the new name for a day: the Worker
+    // stays due, and the next scan reads the right one.
+    const sameRepos = `(SELECT json_extract(value,'$.packageRepos') FROM settings WHERE key = 'config') IS json_extract(?4,'$.packageRepos')`;
     const read = lockfiles.filter((l) => l.deps);
     const rows = read.flatMap((l) => l.deps!.map((d) => ({ script: l.script, name: d.name, locked: d.locked, dev: d.dev ? 1 : 0, source: d.source })));
     writes.push(
       // Dependencies removed from a lockfile that was read again.
       db.prepare(
         `DELETE FROM worker_packages WHERE account = ?1 AND script IN (SELECT value FROM json_each(?2))
-           AND NOT EXISTS (SELECT 1 FROM json_each(?3) AS n WHERE json_extract(n.value,'$.script') = worker_packages.script AND json_extract(n.value,'$.name') = worker_packages.name)`,
-      ).bind(A, j(read.map((l) => l.script)), j(rows)),
+           AND NOT EXISTS (SELECT 1 FROM json_each(?3) AS n WHERE json_extract(n.value,'$.script') = worker_packages.script AND json_extract(n.value,'$.name') = worker_packages.name)
+           AND ${sameRepos}`,
+      ).bind(A, j(read.map((l) => l.script)), j(rows), global.config ?? null),
       db.prepare(
         `INSERT INTO worker_packages (account, script, name, locked, dev, source)
-         SELECT ?1, json_extract(value,'$.script'), json_extract(value,'$.name'), json_extract(value,'$.locked'), json_extract(value,'$.dev'), json_extract(value,'$.source') FROM json_each(?2) WHERE true
+         SELECT ?1, json_extract(value,'$.script'), json_extract(value,'$.name'), json_extract(value,'$.locked'), json_extract(value,'$.dev'), json_extract(value,'$.source') FROM json_each(?2) WHERE ${sameRepos.replace('?4', '?3')}
          ON CONFLICT(account, script, name) DO UPDATE SET locked = excluded.locked, dev = excluded.dev, source = excluded.source
          WHERE worker_packages.locked IS NOT excluded.locked OR worker_packages.dev IS NOT excluded.dev OR worker_packages.source IS NOT excluded.source`,
-      ).bind(A, j(rows)),
+      ).bind(A, j(rows), global.config ?? null),
       db.prepare(
         `UPDATE workers SET packages_checked_at = ?3, packages_error = json_extract(d.value,'$.error')
-         FROM json_each(?2) AS d WHERE workers.account = ?1 AND workers.name = json_extract(d.value,'$.script')`,
-      ).bind(A, j(lockfiles.map((l) => ({ script: l.script, error: l.error }))), stamp),
+         FROM json_each(?2) AS d WHERE workers.account = ?1 AND workers.name = json_extract(d.value,'$.script') AND ${sameRepos}`,
+      ).bind(A, j(lockfiles.map((l) => ({ script: l.script, error: l.error }))), stamp, global.config ?? null),
     );
   }
   if (latest.length) {
@@ -948,6 +978,10 @@ export async function runScan(
   // Daily rollups of the days that are complete, after this scan's hourly rows (same batch, in order).
   const rolled = light ? [] : rollupDays(now, settings.rollup_day);
   writes.push(...rollupStatements(db, A, rolled));
+  // Days that got their totals before this scan read their Durable Object usage.
+  const lastRolled = rolled.at(-1) ?? settings.rollup_day;
+  const rolledUntil = lastRolled ? new Date(Date.parse(`${lastRolled}T00:00:00Z`) + DAY) : null;
+  if (doReadFrom && rolledUntil && doReadFrom < rolledUntil) writes.push(quotaRollup(db, A, isoHour(utcMidnight(doReadFrom)), isoHour(rolledUntil)));
   writes.push(
     setAccountState(db, A, {
       ...(rolled.length ? { rollup_day: rolled.at(-1)! } : {}),
@@ -959,6 +993,7 @@ export async function runScan(
       ...(settings.cron_cpu ? { cron_cpu: settings.cron_cpu } : {}),
       ...(settings.ops_checked ? { ops_unavailable: settings.ops_unavailable ?? '', ops_simple: settings.ops_simple ?? '', ops_checked: settings.ops_checked } : {}),
       ...(settings.quota_unavailable != null ? { quota_unavailable: settings.quota_unavailable } : {}),
+      ...Object.fromEntries(['do_usage_next', 'do_rows_next', 'do_usage_tries', 'do_usage_partial', 'do_usage_missing'].flatMap((k) => (settings[k] === undefined ? [] : [[k, settings[k]]]))),
       ...(settings.ops_since != null ? { ops_since: settings.ops_since } : {}),
       ...(settings.token_status ? { token_expires_on: settings.token_expires_on ?? '', token_status: settings.token_status } : {}),
       ...(settings.token_scope ? { token_scope: settings.token_scope, token_scope_unexpected: settings.token_scope_unexpected ?? '[]' } : {}),
@@ -1168,7 +1203,9 @@ export function mergeInventory(scripts: ApiScript[], workers: ApiWorker[], stamp
     const w = byName.get(s.id);
     return {
       name: s.id,
-      has_modules: flag(s.has_modules),
+      // Static assets without code also report has_modules: false. Wrangler refuses assets with the
+      // Service Worker syntax, so with assets it says nothing about the syntax: stored as unknown.
+      has_modules: s.has_modules === false && s.has_assets ? null : flag(s.has_modules),
       compatibility_date: s.compatibility_date ?? null,
       compat_flags: s.compatibility_flags ?? null,
       handlers: s.handlers ?? [],
@@ -1475,9 +1512,12 @@ export async function loadFacts(
     domains: res.filter((r) => r.kind === 'domain').map((r) => ({ id: r.id, hostname: r.name ?? '', script: r.script })),
     workerNames: new Set(allRows.map((w) => w.name)),
     // A successful listing with zero apps means nothing is covered, not that the check is off.
-    accessDomains: config.modules.access && (res.some((r) => r.kind === 'access') || Boolean(settings.access_listed_at))
-      ? res.filter((r) => r.kind === 'access').flatMap((r) => parse<{ domains?: string[] }>(r.extra, {}).domains ?? [])
-      : null,
+    // A list that could not be read again for days (a permission that was removed) protects nothing: it
+    // counts as empty, and not as unknown, which would close the open findings about it.
+    access: !settings.access_listed_at ? null
+      : now.getTime() - new Date(settings.access_listed_at).getTime() < Math.max(3 * DAY, 2 * config.inventoryIntervalHours * HOUR + 4 * HOUR)
+        ? res.filter((r) => r.kind === 'access').map((r) => parse<Partial<AccessApp>>(r.extra, {}))
+        : [],
     workersSubdomain: subdomain || null,
     trackingDays: Math.floor((now.getTime() - firstMetrics) / DAY),
     retentionDays: config.retentionDays,

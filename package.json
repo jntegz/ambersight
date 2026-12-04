@@ -1,6 +1,6 @@
 {
   "name": "ambersight",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "private": true,
   "description": "See your whole Cloudflare Workers fleet on one page. Read-only. Free. No code changes.",
   "license": "AGPL-3.0-only",
@@ -37,6 +37,6 @@
     "typescript": "^5.9.3",
     "vite": "^8.1.7",
     "vitest": "^5.1.0",
-    "wrangler": "^4.159.0"
+    "wrangler": "^4.171.0"
   }
 }

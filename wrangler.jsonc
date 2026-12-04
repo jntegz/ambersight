@@ -13,7 +13,9 @@
     "run_worker_first": ["/api/*"]
   },
 
-  // History, findings, settings and sessions. Created automatically on first deploy.
+  // History, findings, settings and sessions. Created automatically on first deploy, or before it in the
+  // region you choose, which cannot be changed later (README, "Choose where the database runs"):
+  // npx wrangler d1 create ambersight --location=weur --binding=DB
   "d1_databases": [
     { "binding": "DB", "database_name": "ambersight", "migrations_dir": "migrations" }
   ],

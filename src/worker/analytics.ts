@@ -7,7 +7,7 @@ import { checkOf } from '../shared/findings';
 import { FREE_DAILY, PRICES, STORAGE_LIMITS, unitPrice, type QuotaMetric, type StorageKind } from '../shared/limits';
 import type { AnalyticsView, Finding, FindingListItem, MetricPoint, MetricTotals, Range, Severity, WorkerDetail } from '../shared/types';
 import { monthlyCost } from './cost';
-import { configFrom, getAccountState, getSettings, isoHour, planFrom } from './db';
+import { accountStateQuery, configFrom, getSettings, isoHour, planFrom, settingsFrom, type Preloaded } from './db';
 import type { Env } from './env';
 import { pickAccount, toFinding, type FindingRow } from './overview';
 import { formatWorkerPackages, packagesQuerySql, repoAllowlist, type RawPackageDbRow } from './packages';
@@ -92,12 +92,14 @@ function fill(buckets: string[], rows: (Agg & { k?: string })[]): MetricPoint[] 
 }
 
 /** The last day folded into the daily tables, and the first day of any history. */
-async function historyBounds(db: D1Database, account: string): Promise<{ rolled: string | null; start: string | null }> {
-  const [rolled, first] = await db.batch([
-    db.prepare('SELECT MAX(day) AS d FROM metrics_daily WHERE account = ?1').bind(account),
-    db.prepare(`SELECT MIN(d) AS d FROM (SELECT MIN(day) AS d FROM metrics_daily WHERE account = ?1 UNION ALL SELECT MIN(substr(hour, 1, 10)) FROM metrics_hourly WHERE account = ?1)`).bind(account),
-  ]);
-  return { rolled: (rolled.results[0] as { d: string | null } | undefined)?.d ?? null, start: (first.results[0] as { d: string | null } | undefined)?.d ?? null };
+const historyBoundsQueries = (db: D1Database, account: string): D1PreparedStatement[] => [
+  db.prepare('SELECT MAX(day) AS d FROM metrics_daily WHERE account = ?1').bind(account),
+  // MIN(hour) first, then its day: MIN over an expression reads every hourly row, MIN over the column one.
+  db.prepare(`SELECT MIN(d) AS d FROM (SELECT MIN(day) AS d FROM metrics_daily WHERE account = ?1 UNION ALL SELECT substr(MIN(hour), 1, 10) FROM metrics_hourly WHERE account = ?1)`).bind(account),
+];
+function historyBounds([rolled, first]: D1Result[]): { rolled: string | null; start: string | null } {
+  const d = (r: D1Result) => (r.results[0] as { d: string | null } | undefined)?.d ?? null;
+  return { rolled: d(rolled), start: d(first) };
 }
 
 const median = (xs: number[]): number | null => {
@@ -113,15 +115,15 @@ const QUOTA_LABEL: Record<QuotaMetric, string> = {
   ...Object.fromEntries(FREE_DAILY.map((q) => [q.metric, q.label])),
 } as Record<QuotaMetric, string>;
 
-export async function buildAnalytics(env: Env, requested: string | undefined, range: Range, now = new Date()): Promise<AnalyticsView> {
+export async function buildAnalytics(env: Env, requested: string | undefined, range: Range, now = new Date(), known?: Preloaded): Promise<AnalyticsView> {
   const db = env.DB;
-  const config = configFrom(await getSettings(db));
-  const { account: acct } = await pickAccount(env, requested);
+  const config = configFrom(known?.settings ?? (await getSettings(db)));
+  const { account: acct } = await pickAccount(env, requested, known);
   const A = acct?.id ?? '';
   const plan = planFrom(config, acct?.detected_plan, env.PLAN, A);
   const w = windowOf(range, now);
   const hourly = w.granularity === 'hour';
-  const { rolled, start: historyStart } = await historyBounds(db, A);
+  const { rolled, start: historyStart } = historyBounds(await db.batch(historyBoundsQueries(db, A)));
   // Quotas, cost and storage are daily even for short ranges: at least the last 7 days.
   const dayStart = Math.min(w.start, Math.floor(now.getTime() / DAY) * DAY - 6 * DAY);
   const dayEnd = Math.floor(now.getTime() / DAY) * DAY + DAY;
@@ -130,7 +132,7 @@ export async function buildAnalytics(env: Env, requested: string | undefined, ra
   const yearAgo = dayOf(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
   const sparkStart = w.granularity === 'hour' ? w.start : w.end - 30 * DAY;
 
-  const [series, totals, previous, perWorker, prevWorker, sparkR, quotaR, monthsR, storageR, namesR, workersR, eventsR, deploysR] = await db.batch([
+  const [series, totals, previous, perWorker, prevWorker, sparkR, quotaR, monthsR, storageR, namesR, workersR, eventsR, deploysR, gapR] = await db.batch([
     metricsQuery(db, A, w.start, w.end, rolled, w.granularity, null),
     metricsQuery(db, A, w.start, w.end, rolled, 'total', null, hourly),
     metricsQuery(db, A, w.prevStart, w.start, rolled, 'total', null, hourly),
@@ -170,6 +172,7 @@ export async function buildAnalytics(env: Env, requested: string | undefined, ra
            AND e.at >= d.created_on AND e.at < strftime('%Y-%m-%dT%H:%M:%fZ', d.created_on, '+2 hours'))) AS followed
        FROM deployments d WHERE d.account = ?1 AND d.created_on >= ?2 GROUP BY day`,
     ).bind(A, new Date(w.start).toISOString()),
+    db.prepare(`SELECT 1 AS gap FROM account_state WHERE account = ?1 AND key = 'do_usage_missing' AND value = '1'`).bind(A),
   ]);
 
   // Per Worker, in scope only.
@@ -259,6 +262,7 @@ export async function buildAnalytics(env: Env, requested: string | undefined, ra
         return { name: x.name, amount: round2(amount * (30 / Math.max(1, span))), perMillion: x.totals.requests ? round2((amount / x.totals.requests) * 1e6) : null };
       }).filter((x) => x.amount > 0).sort((a, b) => b.amount - a.amount).slice(0, 20),
       pricesAsOf: PRICES.asOf,
+      doDurationMissing: gapR.results.length > 0,
     };
   }
 
@@ -343,20 +347,24 @@ export function reliability(events: Ev[], start: number, end: number, days: stri
 
 type FRow = FindingRow & { last_seen: string; status_at: string | null; snooze_until: string | null; reopen_count: number | null };
 
-export async function buildWorkerDetail(env: Env, requested: string | undefined, name: string, range: Range, now = new Date()): Promise<WorkerDetail> {
+export async function buildWorkerDetail(env: Env, requested: string | undefined, name: string, range: Range, now = new Date(), known?: Preloaded): Promise<WorkerDetail> {
   const db = env.DB;
-  const global = await getSettings(db);
-  const config = configFrom(global);
-  const { account: acct } = await pickAccount(env, requested);
+  const config = configFrom(known?.settings ?? (await getSettings(db)));
+  const { account: acct } = await pickAccount(env, requested, known);
   const A = acct?.id ?? '';
   const plan = planFrom(config, acct?.detected_plan, env.PLAN, A);
-  const state = A ? await getAccountState(db, A) : {};
   const w = windowOf(range, now);
   const hourly = w.granularity === 'hour';
-  const { rolled, start: historyStart } = await historyBounds(db, A);
+  const [tagsR, stateR, ...boundsR] = await db.batch([
+    db.prepare('SELECT tags FROM workers WHERE account = ?1 AND name = ?2').bind(A, name),
+    accountStateQuery(db, A),
+    ...historyBoundsQueries(db, A),
+  ]);
+  const state = settingsFrom(stateR.results);
+  const { rolled, start: historyStart } = historyBounds(boundsR);
   // Out of scope means not shown: the page answers as it does for a Worker that does not exist. A
   // Worker that is gone has no tags left, but its name still decides, so its history stays hidden too.
-  const row = await db.prepare('SELECT tags FROM workers WHERE account = ?1 AND name = ?2').bind(A, name).first<{ tags: string | null }>();
+  const row = (tagsR.results as { tags: string | null }[])[0];
   if (!inScope(config, name, groupsFor(config, name, row?.tags ? (JSON.parse(row.tags) as string[]) : []))) {
     return {
       name, exists: false, range, granularity: w.granularity, from: new Date(w.start).toISOString(), to: new Date(w.end).toISOString(), historyStart,
@@ -442,9 +450,21 @@ export async function buildWorkerDetail(env: Env, requested: string | undefined,
     t.wallP50 = n50 ? w50 / n50 : null;
     return t;
   };
+  // The part of a window that there can be data for: since the first scan's reach (48 hours before it),
+  // the Worker's creation and the hourly retention, until the last scan. Zeros outside it mean nothing.
+  const since = Math.max(
+    state.first_metrics_at ? Math.floor(Date.parse(state.first_metrics_at) / HOUR) * HOUR - 2 * DAY : 0,
+    wr?.created_on ? Date.parse(wr.created_on) : 0,
+    now.getTime() - config.retentionDays * DAY,
+  );
+  const until = state.last_scan_at ? Date.parse(state.last_scan_at) : now.getTime();
+  const stored = (from: number, to: number) => Math.floor(Math.max(0, (Math.min(to, until) - Math.max(from, since)) / HOUR) * 10) / 10;
   const deployImpact = deploys.slice(0, 20).map((d) => {
     const t = Math.floor(Date.parse(d.created_on) / HOUR) * HOUR;
-    return { id: d.id, createdOn: d.created_on, before: sum(t - DAY, t), after: sum(t + HOUR, t + HOUR + DAY) };
+    return {
+      id: d.id, createdOn: d.created_on, before: sum(t - DAY, t), after: sum(t + HOUR, t + HOUR + DAY),
+      hoursBefore: stored(t - DAY, t), hoursAfter: stored(t + HOUR, t + HOUR + DAY),
+    };
   });
 
   const total = toTotals((totals.results as Agg[])[0]);
@@ -475,7 +495,8 @@ export async function buildWorkerDetail(env: Env, requested: string | undefined,
     workersDev: bool(wr?.workers_dev),
     previewsEnabled: bool(wr?.previews_enabled),
     logsEnabled: bool(wr?.logs_enabled),
-    entryPoints: [...(entriesR.results as { name: string }[]).map((e) => e.name), ...(wr?.workers_dev && subdomain ? [`${name}.${subdomain}.workers.dev`] : [])],
+    // A route and a custom domain can have the same name.
+    entryPoints: [...new Set([...(entriesR.results as { name: string }[]).map((e) => e.name), ...(wr?.workers_dev && subdomain ? [`${name}.${subdomain}.workers.dev`] : [])])],
     bindings: wr?.detail_checked_at && wr.bindings ? JSON.parse(wr.bindings) : null,
     crons: (schedR.results as { crons: string }[])[0] ? JSON.parse((schedR.results as { crons: string }[])[0].crons) : [],
     series: fill(w.buckets, series.results as Agg[]),

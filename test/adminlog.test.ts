@@ -128,6 +128,38 @@ describe('what a settings change counts as', () => {
   });
 });
 
+describe('saving a changed repository mapping', () => {
+  it('drops what was read for that Worker, in the accounts the mapping applies to', async () => {
+    const { env } = setup();
+    const cookie = await session(env);
+    const base = defaultConfig();
+    base.packageRepos = { 'acc1:api': { repo: 'acme/shop' }, 'acc1:web': { repo: 'acme/web' }, jobs: { repo: 'acme/jobs' } };
+    const cells = ['acc1', 'acc2'].flatMap((a) => ['api', 'web', 'jobs'].map((w) => [a, w]));
+    await env.DB.batch([
+      setSettings(env.DB, { config: JSON.stringify(base) }),
+      ...cells.flatMap(([a, w]) => [
+        env.DB.prepare(`INSERT INTO workers (account, name, last_seen, packages_checked_at, packages_error) VALUES (?1, ?2, 'x', 'x', 'old')`).bind(a, w),
+        env.DB.prepare(`INSERT INTO worker_packages (account, script, name, locked, dev, source) VALUES (?1, ?2, 'hono', '1.0.0', 0, 'registry')`).bind(a, w),
+      ]),
+    ]);
+    const left = async () => ({
+      packages: (await env.DB.prepare('SELECT account, script FROM worker_packages ORDER BY account, script').all<{ account: string; script: string }>()).results.map((r) => `${r.account}:${r.script}`),
+      read: (await env.DB.prepare('SELECT account, name FROM workers WHERE packages_checked_at IS NOT NULL AND packages_error IS NOT NULL ORDER BY account, name').all<{ account: string; name: string }>()).results.map((r) => `${r.account}:${r.name}`),
+    });
+
+    expect((await save(env, cookie, (c) => { c.retentionDays += 1; }, base)).status).toBe(200);
+    expect((await left()).packages).toHaveLength(6);
+
+    const res = await save(env, cookie, (c) => {
+      c.packageRepos['acc1:api'] = { repo: 'acme/sites', lockfile: 'pnpm', workspace: 'sites/shop' };
+      delete c.packageRepos.jobs;
+    }, base);
+    expect(res.status).toBe(200);
+    const kept = ['acc1:web', 'acc2:api', 'acc2:web'];
+    expect(await left()).toEqual({ packages: kept, read: kept });
+  });
+});
+
 describe('the admin log', () => {
   it('names the session by a handle that is not its id or stored digest', async () => {
     const { env } = setup();

@@ -6,9 +6,21 @@ import { defaultConfig, parseConfig, type Config } from '../shared/config';
 
 export type Settings = Record<string, string>;
 
+type Pair = { key: string; value: string };
+export const settingsFrom = (rows: unknown[]): Settings => Object.fromEntries((rows as Pair[]).map((r) => [r.key, r.value]));
+
 export async function getSettings(db: D1Database): Promise<Settings> {
-  const { results } = await db.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>();
-  return Object.fromEntries(results.map((r) => [r.key, r.value]));
+  return settingsFrom((await db.prepare('SELECT key, value FROM settings').all<Pair>()).results);
+}
+
+/**
+ * What a dashboard request has read already, along with its session (index.ts). Each D1 call is a
+ * round trip to wherever the database runs, so a view passes this on instead of asking again.
+ */
+export interface Preloaded {
+  settings: Settings;
+  /** Every account row, also the ones switched off, in the order of listAccounts. */
+  accounts: AccountRow[];
 }
 
 export function setSettings(db: D1Database, values: Settings): D1PreparedStatement {
@@ -61,9 +73,11 @@ export function configFrom(settings: Settings): Config {
 
 /** Per-account scan state: last scan, inventory time, dataset availability and so on. */
 export async function getAccountState(db: D1Database, account: string): Promise<Settings> {
-  const { results } = await db.prepare('SELECT key, value FROM account_state WHERE account = ?1').bind(account).all<{ key: string; value: string }>();
-  return Object.fromEntries(results.map((r) => [r.key, r.value]));
+  return settingsFrom((await accountStateQuery(db, account).all<Pair>()).results);
 }
+
+/** The same read as a statement, for a batch. */
+export const accountStateQuery = (db: D1Database, account: string) => db.prepare('SELECT key, value FROM account_state WHERE account = ?1').bind(account);
 
 export function setAccountState(db: D1Database, account: string, values: Settings): D1PreparedStatement {
   const rows = Object.entries(values).map(([key, value]) => ({ key, value }));
@@ -84,10 +98,12 @@ export interface AccountRow {
   added_at: string;
 }
 
+export const ACCOUNT_COLUMNS = ['id', 'name', 'enabled', 'detected_plan', 'added_at'];
+
 /** Watched accounts, oldest first. `all` includes the ones switched off. */
 export async function listAccounts(db: D1Database, all = false): Promise<AccountRow[]> {
   const { results } = await db
-    .prepare(`SELECT id, name, enabled, detected_plan, added_at FROM accounts ${all ? '' : 'WHERE enabled = 1'} ORDER BY added_at, id`)
+    .prepare(`SELECT ${ACCOUNT_COLUMNS.join(', ')} FROM accounts ${all ? '' : 'WHERE enabled = 1'} ORDER BY added_at, id`)
     .all<AccountRow>();
   return results;
 }

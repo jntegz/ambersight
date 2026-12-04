@@ -42,6 +42,9 @@ const ADDRESS = /[^\s@"'<>(),;:]+@[^\s@"'<>(),;:]+\.[A-Za-z]{2,}/g;
 const PACKAGES_UNREADABLE = "Ambersight could not read this Worker's packages.";
 const PACKAGES_FINDING = /^Ambersight could not read this Worker's packages: [\s\S]*$/;
 
+/** The repository a packages finding names (readFrom in packages.ts), whatever the evidence says by now. */
+const READ_FROM = / Read from "[^"\r\n]*"/g;
+
 const noAddress = (s: string) => (s.includes('@') ? s.replace(ADDRESS, '[email]') : s);
 
 /** A copy without one field. The result still has the view's type: API clients treat it as absent. */
@@ -73,8 +76,9 @@ function plainEvidence(evidence: Record<string, unknown>): Record<string, unknow
 export function plainSentence(text: string, evidence: Record<string, unknown>): string {
   if (PACKAGES_FINDING.test(text)) return PACKAGES_UNREADABLE;
   const repo = evidence.repo;
-  const named = typeof repo === 'string' && repo ? text.split(repo).join('the repository') : text;
-  return noAddress(named.replace(AUDIT_CONTEXT, ' A change was recorded shortly before.'));
+  // "@acme/ui-kit" is a package, not the repository acme/ui.
+  const named = typeof repo === 'string' && repo ? text.split(repo).reduce((a, b) => `${a}${a.endsWith('@') ? repo : 'the repository'}${b}`) : text;
+  return noAddress(named.replace(READ_FROM, ' Read from the repository').replace(AUDIT_CONTEXT, ' A change was recorded shortly before.'));
 }
 
 export const plainFinding = <T extends Finding>(f: T): T => ({

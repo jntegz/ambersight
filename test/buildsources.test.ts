@@ -133,6 +133,17 @@ describe('CfClient.buildSources', () => {
     expect(unchecked[0]).toBe('worker-27');
   });
 
+  it('does not take an outage for "this Worker is not connected"', async () => {
+    const down = (status: number) => stub((path) => (path.endsWith('/tag-cron/triggers') ? cfErr(status, 'Try again later') : path.endsWith('/triggers') ? cfOk([]) : cfErr(502, 'Bad gateway')));
+    down(503);
+    expect((await new CfClient('t', 'acc1').buildSources(TAGS)).unchecked).toEqual(['cron']);
+    down(429);
+    expect((await new CfClient('t', 'acc1').buildSources(TAGS)).unchecked).toEqual(['cron']);
+    // A Worker Cloudflare has nothing about is an answer.
+    down(404);
+    expect((await new CfClient('t', 'acc1').buildSources(TAGS)).unchecked).toEqual([]);
+  });
+
   it('fails as a whole when Cloudflare refuses the token, and not for one missing Worker', async () => {
     stub(() => cfErr(403, 'Authentication error'));
     const refused = await new CfClient('t', 'acc1').buildSources(TAGS).catch((e) => e);
@@ -331,7 +342,7 @@ describe('GET /api/build-sources', () => {
     const res = await asSession(e, session, '/api/build-sources?account=acc1');
     expect(res.status).toBe(200);
     expect(res.headers.get('Cache-Control')).toBe('no-store');
-    expect(await res.json()).toEqual({ available: true, sources: { 'shop-web': { provider: 'github', repo: 'acme/sites', rootDir: 'sites/shop' } }, unchecked: 0 } satisfies BuildSourcesView);
+    expect(await res.json()).toEqual({ available: true, sources: { 'shop-web': { provider: 'github', repo: 'acme/sites', rootDir: 'sites/shop' } }, unchecked: [] } satisfies BuildSourcesView);
     // The Workers list, one batch, one trigger read for the Worker the batch did not show: all to Cloudflare.
     expect(calls.map((c) => `${c.host}${c.path.split('?')[0]}`)).toEqual([
       'api.cloudflare.com/accounts/acc1/workers/scripts',
@@ -346,7 +357,7 @@ describe('GET /api/build-sources', () => {
     const { e, session } = await install();
     stub((path) => (path.endsWith('/workers/scripts') ? cfOk([{ id: 'shop-web', tag: 'tag-shop' }]) : cfErr(403, 'Authentication error (code 10000) for token abc')));
     const missing = (await (await asSession(e, session, '/api/build-sources?account=acc1')).json()) as BuildSourcesView;
-    expect(missing).toEqual({ available: false, reason: 'CF_API_TOKEN does not have the Workers CI Read permission.', sources: {}, unchecked: 0 });
+    expect(missing).toEqual({ available: false, reason: 'CF_API_TOKEN does not have the Workers CI Read permission.', sources: {}, unchecked: [] });
 
     stub((path) => (path.endsWith('/workers/scripts') ? cfOk([{ id: 'shop-web', tag: 'tag-shop' }]) : cfErr(400, 'Invalid token')));
     const owned = (await (await asSession(e, session, '/api/build-sources?account=acc1')).json()) as BuildSourcesView;

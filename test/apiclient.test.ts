@@ -17,19 +17,22 @@ async function reply(path: string, res: Response) {
   sent.splice(i, 1)[0].reply(res);
 }
 
+interface View<A extends unknown[]> { (...args: A): Promise<unknown>; seen(...args: A): unknown; prime(...args: A): void }
 /** What is used here. Spelled out because the client needs DOM types, which this project's tsconfig lacks. */
 interface Client {
   api: {
     login(passphrase: string): Promise<unknown>;
     logout(): Promise<unknown>;
     session(): Promise<unknown>;
-    overview(account?: string): Promise<unknown>;
+    overview: View<[account?: string]>;
+    worker: View<[name: string, range: string, account?: string]>;
     findings(status: string): Promise<unknown>;
     acknowledge(id: string): Promise<unknown>;
   };
   ApiError: new (message: string, status: number) => Error;
   closeSession(): void;
   signInCount(): number;
+  keptViews(): { seen: number; primed: number };
   onSessionEnded(fn: () => void): void;
   onAccountRefused(fn: () => void): void;
 }
@@ -169,5 +172,99 @@ describe('after the session has ended', () => {
     const read = api.overview();
     await reply('/api/overview', answer({ workers: [] }));
     await expect(read).resolves.toEqual({ workers: [] });
+  });
+});
+
+describe('views kept in this tab', () => {
+  const PATH = '/api/workers/api?range=7d&account=a';
+
+  it('gives back the last answer of the same view, and nothing for another', async () => {
+    const { api } = await newTab();
+    expect(api.worker.seen('api', '7d', 'a')).toBeNull();
+    const read = api.worker('api', '7d', 'a');
+    await reply(PATH, answer({ name: 'api' }));
+    await read;
+    expect(api.worker.seen('api', '7d', 'a')).toEqual({ name: 'api' });
+    expect(api.worker.seen('api', '30d', 'a')).toBeNull();
+    expect(api.worker.seen('api', '7d', 'b')).toBeNull();
+    // Seen or not, the page asks again.
+    void api.worker('api', '7d', 'a').catch(() => {});
+    expect(sentPaths()).toEqual([PATH]);
+  });
+
+  it('uses an answer asked for ahead of time once, also after it has arrived', async () => {
+    const { api, keptViews } = await newTab();
+    api.worker.prime('api', '7d', 'a');
+    expect(sentPaths()).toEqual([PATH]);
+    await reply(PATH, answer({ name: 'early' }));
+    await expect(api.worker('api', '7d', 'a')).resolves.toEqual({ name: 'early' });
+    expect(sent).toEqual([]);
+    expect(keptViews().primed).toBe(0);
+    void api.worker('api', '7d', 'a').catch(() => {});
+    expect(sentPaths()).toEqual([PATH]);
+  });
+
+  it('does not use an answer asked for long ago', async () => {
+    const { api } = await newTab();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      api.worker.prime('api', '7d', 'a');
+      vi.setSystemTime(Date.now() + 31_000);
+      void api.worker('api', '7d', 'a').catch(() => {});
+      expect(sentPaths()).toEqual([PATH, PATH]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('passes a refusal on to the page that asks, and ends the session as usual', async () => {
+    const { api, ended } = await newTab();
+    api.overview.prime('a');
+    await reply('/api/overview?account=a', answer(NOT_SIGNED_IN, 401));
+    await expect(api.overview('a')).rejects.toMatchObject({ status: 401 });
+    expect(ended).toHaveBeenCalledOnce();
+  });
+
+  it('keeps nothing once the session ends, not even an answer still on its way', async () => {
+    const { api, closeSession, keptViews } = await newTab();
+    const read = api.worker('api', '7d', 'a');
+    await reply(PATH, answer({ name: 'api' }));
+    await read;
+    const late = api.worker('api', '30d', 'a');
+    api.overview.prime('a');
+    closeSession();
+    expect(keptViews()).toEqual({ seen: 0, primed: 0 });
+    await reply('/api/workers/api?range=30d&account=a', answer({ name: 'api' }));
+    await reply('/api/overview?account=a', answer({}));
+    await late;
+    await new Promise((r) => setTimeout(r));
+    expect(keptViews()).toEqual({ seen: 0, primed: 0 });
+  });
+
+  it('keeps nothing from before a change, nor an answer that overlapped with it', async () => {
+    const { api, keptViews } = await newTab();
+    const read = api.worker('api', '7d', 'a');
+    await reply(PATH, answer({ findings: ['f'] }));
+    await read;
+    const change = api.acknowledge('f');
+    expect(keptViews().seen).toBe(0);
+    const during = api.worker('api', '7d', 'a');
+    await reply('/api/findings/f/acknowledge', answer({ ok: true }));
+    await change;
+    await reply(PATH, answer({ findings: ['f'] }));
+    await during;
+    expect(api.worker.seen('api', '7d', 'a')).toBeNull();
+  });
+
+  it('keeps a limited number of views', async () => {
+    const { api, keptViews } = await newTab();
+    for (let i = 0; i < 45; i++) {
+      const read = api.worker(`w${i}`, '7d');
+      await reply(`/api/workers/w${i}?range=7d`, answer({ i }));
+      await read;
+    }
+    expect(keptViews().seen).toBe(40);
+    expect(api.worker.seen('w0', '7d')).toBeNull();
+    expect(api.worker.seen('w44', '7d')).toEqual({ i: 44 });
   });
 });

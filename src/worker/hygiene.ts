@@ -2,10 +2,11 @@
 // Pure functions over Worker metadata and the account inventory.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import type { Config, Thresholds } from '../shared/config';
+import { matchPattern, type Config, type Thresholds } from '../shared/config';
 import { SAFE_NAME } from '../shared/findings';
 import { fmtBytes } from '../shared/limits';
 import type { Finding } from '../shared/types';
+import type { AccessApp, AccessTargets } from './cf';
 import { finding, type WorkerMeta, type WorkerStats } from './checks';
 
 export type StorageKind4 = 'kv' | 'd1' | 'r2' | 'queues';
@@ -38,8 +39,8 @@ export interface InventoryFacts {
   domains: { id: string; hostname: string; script: string | null }[];
   /** Every Worker in the account, in scope or not. Undefined when not worked out (older callers). */
   workerNames?: Set<string>;
-  /** null = Access check off or not readable. */
-  accessDomains: string[] | null;
+  /** Access applications in the account. Empty when the last list is days old; null when none was ever read. */
+  access: Partial<AccessApp>[] | null;
   workersSubdomain: string | null;
   /** Days since Ambersight first stored metrics for this account. */
   trackingDays: number;
@@ -197,20 +198,83 @@ export function hostOf(pattern: string): string {
 }
 
 /**
- * True if Access application domains cover every host an entry point (route pattern, hostname)
- * serves. An app scoped to a path protects only that path, so it does not count; "*.host" covers
- * subdomains but not the apex; a route "*host/*" serves the apex and every subdomain.
+ * Does an application's hostname cover `host`? One `*` stands for part of one label or all of it, so
+ * "*.example.com" covers neither "example.com" nor "a.b.example.com". `host` can have a `*` of its own,
+ * at the start of a label, for "every such name": then all of them have to be covered.
  */
-export function accessCovers(appDomains: string[], entry: string): boolean {
+function hostCovers(app: string, host: string): boolean {
+  const want = app.split('.');
+  const have = host.split('.');
+  return want.length === have.length && want.every((w, i) => {
+    const label = have[i];
+    if (!label.includes('*')) return matchPattern(w, label);
+    return w === label || (w.startsWith('*') && !w.includes('*', 1) && label.startsWith('*') && label.slice(1).endsWith(w.slice(1)));
+  });
+}
+
+/** The hostnames of applications for a whole host. One for a path covers only that path, so it does not count. */
+const rootHosts = (domains: string[]) => domains
+  .map((d) => d.replace(/^https?:\/\//, '').toLowerCase().split('/'))
+  .filter(([, ...path]) => ['', '*'].includes(path.join('/')))
+  .map(([app]) => app);
+
+/**
+ * How closely the best of these application hostnames fits `host`: -1 for none, more for a longer
+ * pattern, most for the name itself.
+ */
+const closest = (domains: string[], host: string): number =>
+  Math.max(-1, ...rootHosts(domains).filter((app) => hostCovers(app, host)).map((app) => (app === host ? Number.MAX_SAFE_INTEGER : app.replace(/\*/g, '').length)));
+
+/** The hosts an entry point (route pattern, hostname) serves: "*host/*" is the apex and every subdomain. */
+function hostsOf(entry: string): string[] {
   const host = hostOf(entry);
-  const needed = host.startsWith('*.') ? [host] : host.startsWith('*') ? [host.slice(1), `*.${host.slice(1)}`] : [host];
-  const apps = appDomains
-    .map((d) => d.replace(/^https?:\/\//, '').toLowerCase().split('/'))
-    .filter(([, ...path]) => ['', '*'].includes(path.join('/')))
-    .map(([h]) => h);
-  const covers = (app: string, h: string) =>
-    app === h || (app.startsWith('*.') && (h.startsWith('*.') ? h.slice(1) : h).endsWith(app.slice(1)));
-  return needed.every((h) => apps.some((app) => covers(app, h)));
+  return host.startsWith('*') && !host.startsWith('*.') ? [host.slice(1), `*.${host.slice(1)}`] : [host];
+}
+
+/** True if Access application domains cover every host an entry point serves. */
+export const accessCovers = (appDomains: string[], entry: string): boolean => hostsOf(entry).every((h) => closest(appDomains, h) >= 0);
+
+export interface AccessCoverage {
+  /** Is this entry point (route pattern, hostname) of this Worker behind Access? */
+  entry: (worker: string, entry: string) => boolean;
+  worker: (worker: string) => boolean;
+  previews: (worker: string) => boolean;
+}
+
+/**
+ * What the Access applications cover together. The most specific one decides: an application for a
+ * hostname (the closest match first), then one for this Worker, then one for all Workers. Covering a
+ * Worker covers its previews, unless an application for the previews says otherwise. Between two that
+ * say opposite things about the same target, the open one counts, so that doubt raises a finding.
+ */
+export function accessCoverage(
+  apps: Partial<AccessApp>[] | null, subdomain: string | null = null,
+  /** The Worker that answers on a hostname, if another one than the one asked about may. */
+  ownerOf: (host: string) => string | undefined = () => undefined,
+): AccessCoverage {
+  const gates: Partial<AccessTargets>[] = apps ?? [];
+  const opens = gates.map((a) => (a as Partial<AccessApp>).open ?? {}) as Partial<AccessTargets>[];
+  const gated = gates.flatMap((a) => a.domains ?? []);
+  const exempt = opens.flatMap((a) => a.domains ?? []);
+  const exemptHosts = rootHosts(exempt);
+  /** true or false when some application names the target, undefined when none does. */
+  const says = (test: (a: Partial<AccessTargets>) => boolean | undefined) => (opens.some(test) ? false : gates.some(test) ? true : undefined);
+  const host = (w: string, h: string) => {
+    // "Every such name" is not covered when one of them is open, unless another Worker answers there.
+    if (h.includes('*') && exemptHosts.some((e) => e !== h && hostCovers(h, e) && (ownerOf(e) ?? w) === w && closest(gated, e) <= closest(exempt, e))) return false;
+    const [gate, open] = [closest(gated, h), closest(exempt, h)];
+    return gate < 0 && open < 0 ? undefined : gate > open;
+  };
+  const own = (w: string) => says((a) => a.workers?.includes(w));
+  const all = () => says((a) => a.allWorkers);
+  const worker = (w: string) => own(w) ?? all() ?? false;
+  return {
+    worker,
+    // Previews answer on <version or alias>-<worker>.<subdomain>.workers.dev.
+    previews: (w) => (subdomain ? host(w, `*-${w}.${subdomain}.workers.dev`.toLowerCase()) : undefined)
+      ?? says((a) => a.previewWorkers?.includes(w)) ?? own(w) ?? says((a) => a.allPreviews) ?? all() ?? false,
+    entry: (w, e) => hostsOf(e).every((h) => host(w, h) ?? worker(w)),
+  };
 }
 
 /** Public entry points per Worker: routes, custom domains and workers.dev. */
@@ -231,10 +295,18 @@ export function entryPoints(meta: WorkerMeta[], inv: InventoryFacts): Map<string
 export function exposureFindings(meta: WorkerMeta[], inv: InventoryFacts, accessCheck: boolean): Finding[] {
   const out: Finding[] = [];
   const entries = entryPoints(meta, inv);
+  // On workers.dev, "staging-admin" can be a preview of admin or a Worker of that name.
+  const owners = new Map([...entries].flatMap(([name, list]) => list.filter((e) => !hostOf(e).includes('*')).map((e) => [hostOf(e), name] as const)));
+  if (inv.workersSubdomain) for (const name of inv.workerNames ?? meta.map((m) => m.name)) owners.set(`${name}.${inv.workersSubdomain}.workers.dev`.toLowerCase(), name);
+  const ownPreviews = [...(inv.workerNames ?? [])];
+  const access = accessCoverage(inv.access, inv.workersSubdomain, (host) => owners.get(host)
+    // "*-staging-admin" is the previews of the Worker with the longest name that fits.
+    ?? (host.endsWith(`.${inv.workersSubdomain}.workers.dev`) ? ownPreviews.filter((n) => host.split('.')[0].endsWith(`-${n.toLowerCase()}`)).sort((a, b) => b.length - a.length)[0] : undefined));
   for (const w of meta) {
     if (!w.listed) continue;
+    const previewsPublic = w.previewsEnabled && !access.previews(w.name);
     const zoneEntries = [...inv.routes.filter((r) => r.script === w.name).map((r) => r.pattern), ...inv.domains.filter((d) => d.script === w.name).map((d) => d.hostname)];
-    if (w.previewsEnabled && w.workersDev === false) {
+    if (previewsPublic && w.workersDev === false) {
       out.push(finding(
         'exposure', w.name, 'previews-without-workers-dev', 'critical',
         'Preview URLs are public although workers.dev is switched off.',
@@ -242,7 +314,7 @@ export function exposureFindings(meta: WorkerMeta[], inv: InventoryFacts, access
         'Turn off preview URLs (preview_urls = false) or protect them with Cloudflare Access. Disabling workers.dev does not disable previews.',
         DOCS.previews,
       ));
-    } else if (w.previewsEnabled) {
+    } else if (previewsPublic) {
       out.push(finding(
         'exposure', w.name, 'preview-urls', 'warning',
         'Every version of this Worker gets a public preview URL.',
@@ -253,15 +325,18 @@ export function exposureFindings(meta: WorkerMeta[], inv: InventoryFacts, access
     }
     if (w.workersDev && w.handlers.includes('fetch')) {
       const host = inv.workersSubdomain ? `${w.name}.${inv.workersSubdomain}.workers.dev` : 'workers.dev';
+      const behindAccess = inv.workersSubdomain ? access.entry(w.name, host) : access.worker(w.name);
       if (zoneEntries.length) {
         out.push(finding(
           'exposure', w.name, 'workers-dev-duplicate', 'warning',
           `This Worker also answers on ${host}, next to ${zoneEntries[0]}.`,
           { workersDev: host, alsoOn: zoneEntries.slice(0, 3).join(', ') },
-          'Requests on workers.dev skip your zone settings such as WAF and Access. Set workers_dev = false if you do not use it.',
+          behindAccess
+            ? 'Access covers this address too, but requests on workers.dev skip your zone settings such as WAF rules. Set workers_dev = false if you do not use it.'
+            : 'Requests on workers.dev skip your zone settings such as WAF and Access. Set workers_dev = false if you do not use it.',
           DOCS.workersDev,
         ));
-      } else {
+      } else if (!behindAccess) {
         out.push(finding(
           'exposure', w.name, 'workers-dev-public', 'info',
           `This Worker is public on ${host}.`,
@@ -271,14 +346,14 @@ export function exposureFindings(meta: WorkerMeta[], inv: InventoryFacts, access
         ));
       }
     }
-    if (accessCheck && inv.accessDomains) {
-      const open = (entries.get(w.name) ?? []).filter((e) => !accessCovers(inv.accessDomains!, e));
+    if (accessCheck && inv.access) {
+      const open = (entries.get(w.name) ?? []).filter((e) => !access.entry(w.name, e));
       if (open.length) {
         out.push(finding(
           'exposure', w.name, 'not-behind-access', 'warning',
           `${open.length === 1 ? 'One public URL is' : `${open.length} public URLs are`} not covered by a Cloudflare Access application.`,
           { uncovered: open.slice(0, 3).join(', ') },
-          'Ignore for public sites. For internal tools, add a self-hosted Access application for these hostnames.',
+          'Ignore for public sites. For an internal tool, open the Worker\'s Access tab and choose Protect this Worker behind Access.',
           DOCS.access,
         ));
       }

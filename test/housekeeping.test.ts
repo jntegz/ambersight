@@ -36,7 +36,7 @@ const stats = (name: string, requestsWindow: number): WorkerStats => ({
 });
 function inv(storage: StorageFact[], over: Partial<InventoryFacts> = {}): InventoryFacts {
   return {
-    bindingsComplete: true, refreshed: true, storage, routes: [], domains: [], accessDomains: null, workersSubdomain: null,
+    bindingsComplete: true, refreshed: true, storage, routes: [], domains: [], access: null, workersSubdomain: null,
     trackingDays: 60, retentionDays: 30, activitySince: { kv: LONG_AGO, d1: LONG_AGO, r2: LONG_AGO, queues: LONG_AGO }, ...over,
   };
 }

@@ -19,8 +19,8 @@ Each cron run scans one account: the one that is most overdue. A scan that fails
 1. **Lists your Workers**, with their handlers, `workers.dev` and preview settings, and observability settings. A Worker that appeared or disappeared since the last scan is recorded for the digest.
 2. **Reads hourly metrics** from the GraphQL Analytics API: requests, errors, CPU time (total, median and p99), wall time (median and p99), subrequests and invocations that hit a limit, by limit. The totals and the limit outcomes come in one request. It fetches from the last stored hour (to complete it) onwards, at most 48 hours back.
 3. **Reads cron runs** for Workers with a `scheduled()` handler, for the last 25 hours. If the dataset is not available on your account, Ambersight tries again once a day.
-4. **Reads storage operations** for D1, KV, R2, Queues and Durable Objects, but only for the kinds your account actually has, all kinds in one request. The same query carries the free-limit numbers: D1 rows read and written, and KV operations by type, which are also kept per database and namespace. Workflow steps and Workers AI neurons are read only when a Worker binds them.
-5. **Refreshes the inventory** once a day, at 03:00 UTC by default: custom domains, the zone list, Pages projects, the lists of KV namespaces, D1 databases, R2 buckets and queues, Access applications if that check is on, storage sizes, the most expensive D1 queries, the plan, the API token's expiry date, and the update check.
+4. **Reads storage operations** for D1, KV, R2, Queues and Durable Objects, but only for the kinds your account actually has, all kinds in one request. The same query carries the free-limit numbers: D1 rows read and written, and KV operations by type, which are also kept per database and namespace. Durable Object duration and rows, Workflow steps and Workers AI neurons are read only when a Worker binds them, each in a request of its own. Durable Object usage goes on from the last hour that was read, so a failed request leaves no gap in the month.
+5. **Refreshes the inventory** once a day, at 03:00 UTC by default: custom domains, the zone list, Pages projects, the lists of KV namespaces, D1 databases, R2 buckets and queues, Access applications if the token may read them, storage sizes, the most expensive D1 queries, the plan, the API token's expiry date, and the update check.
 6. **Reads Cloudflare's own notifications and the audit log** every 6 hours, each since its last read.
 7. **Works through the zones**: routes, certificates and DNS records, per zone, the most overdue first, with a share of the scan's budget. Each zone is read at least once a day.
 8. **Fetches per-Worker detail**: bindings and compatibility settings, deployments and cron schedules. Each Worker's detail is refreshed every 6 hours, a few Workers per scan. A binding that disappeared since the last read is noted for the drift check.
@@ -33,6 +33,8 @@ When an account rejects a combined GraphQL request, Ambersight reads its dataset
 ## What a page view costs
 
 Nothing on the Cloudflare side: every page reads Ambersight's own D1 database. The overview, Analytics, Worker pages, Timeline and Resources are built once after each change (a scan, an acknowledge or snooze, a settings save) and then served from one cached row. An API client that already has the current version gets `304 Not Modified` through the ETag. The signed-in dashboard is sent `no-store`, so the browser's HTTP cache keeps no copy. Charts longer than 7 days read the daily tables, so a 12-month chart of 200 Workers reads a few thousand rows, not millions.
+
+How long a page takes depends mostly on where that database runs: each call to it is a trip there and back, about 0.2 seconds between Europe and the west coast of the United States. A stored view takes one such trip, together with the session check, and building one takes two or three. The `Server-Timing` header of every answer to a signed-in browser shows the trips and their time (in the browser's developer tools, under **Network › Timing**). If it is far from you, see [where the database runs](configuration.md#where-the-database-runs).
 
 ## Staying inside the free plan
 
@@ -173,6 +175,8 @@ The dashboard works from the API and stores nothing it needs to keep. Two things
 
 An offline copy is served for 7 days, as long as a session lasts, and deleted after that. All copies go as soon as the browser sees that the session has ended, and when you sign out. The selected account, last-visit times and chosen group go with them, so **Since your last visit** starts again after the next sign-in; the other preferences stay.
 
+While the dashboard is open, the tab also remembers the last answer of each page you visited, so that going back shows it at once while the current one loads. That is in memory only: it is gone when the tab closes or reloads, when the session ends, and after any change you make.
+
 If the server cannot confirm a sign-out, the sign-in page says that the session may still be active and offers to try again. The browser also retries when the connection returns and at the next page load.
 
 ## Where your data goes
@@ -184,6 +188,8 @@ Ambersight talks to these places, and only these:
 - The e-mail address and webhook you configure, for alerts.
 - Only if you turn the check on: `www.cloudflarestatus.com`, Cloudflare's public status page, once a day and when an alert is about to go out. The request carries nothing about your account.
 - Only if you set up Turnstile: `challenges.cloudflare.com`, to check the sign-in challenge.
+
+Ambersight itself sends nothing to an AI assistant. If you connect one to the [MCP server](mcp.md) with an API token, it asks, and what it reads goes to the company that runs it.
 
 The optional Workers AI summary runs on Workers AI in your own account. It is given each check's severity, name and number of findings and the names of the Workers affected, and nothing else: no finding text, account names or people's names.
 

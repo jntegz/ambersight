@@ -10,12 +10,6 @@
     kind?: 'line' | 'area' | 'bar';
     dashed?: boolean;
   }
-  export interface ChartMarker {
-    index: number;
-    label: string;
-    tone?: 'critical' | 'muted';
-  }
-
   /** "Nov 9" or "14:00" from an ISO day or hour. */
   export function bucketLabel(t: string, granularity: 'hour' | 'day', long = false): string {
     const d = new Date(granularity === 'day' ? `${t}T00:00:00Z` : t);
@@ -38,6 +32,7 @@
 
 <script lang="ts">
   import { downloadCsv } from '../lib/download';
+  import { mergeMarkers, type ChartMarker } from '../lib/markers';
   let {
     labels, granularity, series, format, title, height = 200, markers = [], limit = null, stacked = false, partialLast = true, csvName = '',
   }: {
@@ -121,7 +116,8 @@
     else return;
     e.preventDefault();
   }
-  const markerAt = $derived(new Map(markers.map((m) => [m.index, m])));
+  const shownMarkers = $derived(mergeMarkers(markers));
+  const markerAt = $derived(new Map(shownMarkers.map((m) => [m.index, m])));
   const empty = $derived(series.every((s) => s.values.every((v) => !v)));
   /** What a screen reader says for one bucket. */
   function readout(i: number): string {
@@ -161,7 +157,7 @@
       <g class="xaxis">
         {#each xLabels as l (l.i)}<text x={x(l.i)} y={height - 6} text-anchor="middle">{l.text}</text>{/each}
       </g>
-      {#each markers as m (m.index)}
+      {#each shownMarkers as m (m.index)}
         <line class="marker" class:critical={m.tone === 'critical'} x1={x(m.index)} x2={x(m.index)} y1={PAD.top} y2={PAD.top + plotH} />
         <path class="marker-head" class:critical={m.tone === 'critical'} d="M{x(m.index) - 4} {PAD.top} h8 l-4 6z" />
       {/each}

@@ -2,6 +2,68 @@
 
 All notable changes to Ambersight. Each version here has a matching [GitHub release](https://github.com/jntegz/ambersight/releases), which is what the update notice in the dashboard reads.
 
+## 1.1.6 (2026-12-04)
+
+Ask an AI assistant about your Workers, much faster pages, and three places where Ambersight no longer matched Cloudflare: Access set on a whole Worker, what Durable Objects cost, and the AI summary's model. No migration and no new dependency.
+
+### Upgrading
+
+- **If you use Cloudflare Access**, add *Access: Apps and Policies Read* to `CF_API_TOKEN` (**My Profile › API Tokens › Edit › Account**). It is optional. Without it Ambersight cannot see Access, and a Worker or preview you protected is still reported as public.
+- **The estimated bill can go up** on an account with Durable Objects, because their duration and rows now count. If you set a monthly budget, it may be reached sooner.
+- **If you use the Packages check**, look at the end of each finding: it now says which repository and folder it was read from. If that is not where you deploy the Worker from, correct the mapping in **Settings › npm Packages**.
+
+### Ask an AI assistant (MCP)
+
+- **Read-only MCP server** at `/api/mcp`, for Claude Code, Cursor and other assistants: which Worker needs attention and why, what changed before it broke, how close the limits are, what looks unused. Eight tools, each reading one route of the existing API.
+- **It uses the read-only API tokens you already have**, with their accounts, expiry and person-linked setting. A token reads through it exactly what it reads from the API. A dashboard session does not work there.
+- **It cannot change anything**, in Ambersight or in Cloudflare, and never calls the Cloudflare API.
+- **Settings › Security** shows the command that connects Claude Code right after you create a token.
+- **What the assistant reads goes to the company that runs it.** Nothing is sent unless you connect one. See [docs/mcp.md](docs/mcp.md) before you do.
+- The protocol (`2026-07-28`, and the earlier ones with a handshake) is written out in one file.
+
+### Faster pages
+
+- **A page makes one to three trips to the database instead of up to eleven.** D1 runs in one place, and each trip there and back can take 0.2 seconds, so this is most of the waiting time for anyone far from it.
+- **The first page asks for everything at once**, instead of waiting for the session, then the overview, then the page itself.
+- **Going back to a page you already opened shows it at once**, while the current version loads. It is kept in the tab's memory only, and dropped when you sign out or change something.
+- **Settings opens without waiting for Cloudflare.** The check of what your token can see runs next to it and fills in the account list and the detected plan.
+- **The setup wizard checks where the database runs.** If it is far from you, it says how long each trip takes and how to use one in a closer region while it is still empty. It asks nothing new of Cloudflare and stores nothing about where you are. The install steps now start with choosing that region: see [where the database runs](docs/configuration.md#where-the-database-runs).
+- Every answer to a signed-in browser says how long it waited for the database, in a `Server-Timing` header.
+
+### Added
+
+- **Copy findings** on a Worker's page and on the Findings page, and a copy icon on every finding: the check, the message, the fix and the evidence as text, to paste into an AI assistant or a ticket. People's names, the account and delete commands are left out.
+- **Copy packages with their status**: all of one Worker's from its page, or what the filters show from the Packages page, with the advisories and fixed versions.
+- Three checks for the Free plan's daily limits, 95 in total: `budget:free-daily-do-duration` (13,000 GB-seconds), `budget:free-daily-do-rows-read` (5 million) and `budget:free-daily-do-rows-written` (100,000).
+- `GET /api/timeline` and `GET /api/findings` take `&worker=<name>` for one Worker's own entries, however busy the rest of the account is.
+- The idle-loop finding for Durable Objects says that the time the objects stay active is billed on top of the requests.
+
+### Fixed: in step with Cloudflare
+
+- **Access set on a whole Worker, on previews or on all Workers is recognised.** Ambersight only knew Access applications for hostnames, so a Worker protected from its **Access** tab, as the README recommends, was reported as not behind Access, and preview findings stayed after you protected previews. Ambersight now reads the Access applications once a day even with the Access coverage check off, and all of them instead of the first page. What an application leaves open to everyone, through a Bypass policy or a public destination, counts as open and not as protected, and a list that could not be read for days is no longer relied on. A wildcard such as `*.example.com` now covers one level, as it does in Cloudflare. [How Access counts](docs/checks.md#exposure).
+- **Durable Object duration and rows count** in the estimated bill, the forecast, the monthly budget and Analytics. The first scan reads them back to the start of the month, and after a failed request the next scan goes on where the last one stopped. Cloudflare does not document these fields, so if some or all of them cannot be read, the estimate says so.
+- **The plain-language digest summary was missing since 20 November 2026.** Cloudflare retired its default model, `llama-3.2-3b-instruct`. The default is now `@cf/ibm-granite/granite-4.0-h-micro`, and settings that still name the old one are switched to it. A different model you chose stays. When a summary fails, **Settings › Digest** now says why.
+
+### Fixed: npm packages
+
+- **Findings say which repository and folder they were read from.** A Worker mapped to the wrong repository got another project's vulnerabilities, and nothing in the finding showed it.
+- **Changing a Worker's repository takes effect at the next scan.** The earlier repository's packages and findings stayed for up to a day, also when you changed it while a scan was running.
+- **The fixed version of an advisory is the one for your release line.** It could be an older version than the locked one, a major update you did not need, or a version the same advisory still affects.
+- **Advisories after the eighth get their severity.** Only 8 were ever read, so a critical one could stay a Warning. The others now follow on the next scans, runtime dependencies first. One that OSV.dev does not answer about no longer holds up the rest, and is asked for again once a day.
+- **Settings › npm Packages no longer calls a right mapping wrong after a GitHub owner was renamed.** A repository of the same name under another owner is offered as something to check, not as Cloudflare's answer. When Cloudflare was asked and nothing confirms a mapping, its row says so.
+
+### Fixed: dashboard
+
+- **A Worker page with two deploys in the same hour (or day, on longer ranges) never finished loading.** Its charts stopped on the second deploy and the page stayed on its placeholder. Such deploys now share one marker that names them.
+- The Worker page could stop in the same way when a route and a custom domain have the same name.
+- **Switching between accounts quickly could show one account's data under the other's name**, on the Overview, Timeline, Resources and Packages pages. A late answer is now dropped, and another account's data is cleared at once.
+- **An acknowledge, snooze or restore that failed said nothing.** The page now shows why, and leaves the finding as it was.
+- The finding about public preview URLs said that workers.dev is switched "off", in quotes, as if that were a name.
+
+### Security
+
+- Security updates and improvements.
+
 ## 1.1.5 (2026-11-24)
 
 Passkeys and e-mailed sign-in links, repository suggestions for the Packages check taken from Workers Builds, clearer client digests and reports, and security updates and improvements.
