@@ -1,7 +1,7 @@
 <!-- Sign-in. With passkeys: a passkey first, an e-mailed link as the fallback, and the passphrase only to recover. Without: the passphrase (the ADMIN_PASSPHRASE secret), or a link. -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { untrack } from 'svelte';
   import { api } from '../lib/api';
   import { passkeysSupported } from '../lib/passkey';
   import Logo from './Logo.svelte';
@@ -25,35 +25,41 @@
 
   // ---- Optional Cloudflare Turnstile (TURNSTILE_SITE_KEY + TURNSTILE_SECRET on the Worker), for
   // the passphrase and for asking for a link. A passkey needs no browser check: it cannot be guessed.
-  type Turnstile = { render: (el: HTMLElement, o: Record<string, unknown>) => string; reset: (id?: string) => void };
+  type Turnstile = { render: (el: HTMLElement, o: Record<string, unknown>) => string; reset: (id?: string) => void; remove?: (id: string) => void };
   let widgetEl = $state<HTMLElement>();
   let widgetId: string | undefined;
   let token = $state('');
   const TS_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-  onMount(() => {
-    if (!turnstileSiteKey) return;
-    const render = () => {
-      const ts = (window as unknown as { turnstile?: Turnstile }).turnstile;
-      if (!ts || !widgetEl) return;
-      widgetId = ts.render(widgetEl, {
-        sitekey: turnstileSiteKey,
-        theme: 'auto',
-        callback: (t: string) => (token = t),
-        'expired-callback': () => (token = ''),
-        'error-callback': () => (token = ''),
-      });
-    };
-    if ((window as unknown as { turnstile?: Turnstile }).turnstile) return render();
+  const turnstile = () => (window as unknown as { turnstile?: Turnstile }).turnstile;
+  // The key can arrive after this page (a session that ended while the app was open), and the box is
+  // drawn again when the form changes: the widget follows both.
+  let scriptReady = $state(!!turnstile());
+  $effect(() => {
+    if (!turnstileSiteKey || scriptReady) return;
     const script = Object.assign(document.createElement('script'), { src: TS_SRC, async: true, defer: true });
-    script.onload = render;
+    script.onload = () => (scriptReady = true);
     script.onerror = () => (error = 'The browser check could not load. Check your connection or ad blocker.');
     document.head.appendChild(script);
+    return () => { script.onload = script.onerror = null; };
+  });
+  $effect(() => {
+    const ts = turnstile();
+    if (!turnstileSiteKey || !scriptReady || !widgetEl || !ts) return;
+    untrack(() => (token = ''));
+    const id = (widgetId = ts.render(widgetEl, {
+      sitekey: turnstileSiteKey,
+      theme: 'auto',
+      callback: (t: string) => (token = t),
+      'expired-callback': () => (token = ''),
+      'error-callback': () => (token = ''),
+    }));
+    return () => ts.remove?.(id);
   });
   /** A Turnstile token works once: get a fresh one for the next try. */
   function resetCheck() {
     if (!turnstileSiteKey) return;
     token = '';
-    (window as unknown as { turnstile?: Turnstile }).turnstile?.reset(widgetId);
+    turnstile()?.reset(widgetId);
   }
   const needsCheck = $derived(!!turnstileSiteKey && !token);
 

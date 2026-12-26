@@ -27,7 +27,11 @@
   const reach = (t: TokenInfo) => (t.accounts === 'all' ? 'all accounts' : t.accounts.map(accountName).join(', '));
 
   onMount(async () => {
-    [tokens, watched] = await Promise.all([api.tokens().catch(() => []), api.accounts().catch(() => [])]);
+    const failed = (what: string) => (e: unknown) => {
+      error = `${what} could not be read: ${(e as Error).message}`;
+      return [];
+    };
+    [tokens, watched] = await Promise.all([api.tokens().catch(failed('The tokens')), api.accounts().catch(failed('The accounts'))]);
   });
   async function create() {
     busy = true;

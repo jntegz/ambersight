@@ -11,23 +11,28 @@
   import SinceLastVisit from './components/SinceLastVisit.svelte';
   import CommandPalette, { type Command } from './components/CommandPalette.svelte';
   import Accounts from './pages/Accounts.svelte';
-  import Analytics from './pages/Analytics.svelte';
   import Findings from './pages/Findings.svelte';
-  import Worker from './pages/Worker.svelte';
   import Overview from './pages/Overview.svelte';
-  import Packages from './pages/Packages.svelte';
   import Resources from './pages/Resources.svelte';
-  import Settings from './pages/Settings.svelte';
-  import Setup from './pages/Setup.svelte';
   import Timeline from './pages/Timeline.svelte';
   import { auth } from './lib/auth.svelte';
-  import { api, ApiError, closeSession, num, onAccountRefused, onSessionEnded, signInCount, timeAgo, UNKNOWN_ACCOUNT, workerHref } from './lib/api';
+  import { answeredAt, api, ApiError, closeSession, num, onAccountRefused, onAnswerFrom, onSessionEnded, signInCount, timeAgo, UNKNOWN_ACCOUNT, workerHref } from './lib/api';
   import { forgetFleetData, SIGN_OUT_PENDING } from './lib/browserData';
   import { httpUrl } from './lib/links';
+  import { lazyPage } from './lib/lazy.svelte';
   import { clearOfflineCopies } from './lib/offline';
   import { loadPrefs } from './lib/prefs';
   import { parseHash, rangeParam, safeDecode, type Route } from './lib/route';
   import { currentTheme, setTheme, type Theme } from './lib/theme';
+  import { sortBy } from './lib/sortNames';
+
+  // The larger pages, and the setup that is seen once: downloaded when they are opened.
+  const analyticsPage = lazyPage(() => import('./pages/Analytics.svelte'));
+  const packagesPage = lazyPage(() => import('./pages/Packages.svelte'));
+  const settingsPage = lazyPage(() => import('./pages/Settings.svelte'));
+  const setupPage = lazyPage(() => import('./pages/Setup.svelte'));
+  const workerPage = lazyPage(() => import('./pages/Worker.svelte'));
+  const LAZY: Partial<Record<Route, { load(): void }>> = { analytics: analyticsPage, packages: packagesPage, settings: settingsPage, worker: workerPage };
 
   type View = 'loading' | 'login' | 'link' | 'ready' | 'error';
   let view = $state<View>('loading');
@@ -50,6 +55,7 @@
   }
   let data = $state<OverviewData | null>(null);
   let config = $state<Config | null>(null);
+  /** Why the last refresh failed. With data on the page it is a notice, and the data stays. */
   let error = $state('');
   let loginMessage = $state('');
   let scanning = $state(false);
@@ -62,7 +68,10 @@
   const ACCOUNT_KEY = 'ambersight-account';
   let selected = $state<string | null>((() => { try { return localStorage.getItem(ACCOUNT_KEY); } catch { return null; } })());
   let accounts = $state<AccountSummary[] | null>(null);
+  let accountsError = $state('');
   const multi = $derived((data?.accountCount ?? 1) > 1);
+  /** False while another account was picked and its overview has not arrived: `data` is still the last one's. */
+  const showing = $derived(!selected || !data?.account || data.account.id === selected);
   function remember(id: string | null) {
     selected = id;
     try {
@@ -82,14 +91,19 @@
     const mine = session;
     try {
       const list = await api.accounts();
-      if (mine === session) accounts = list;
-    } catch {
-      if (mine === session) accounts = null;
+      if (mine !== session) return;
+      accounts = list;
+      accountsError = '';
+    } catch (e) {
+      if (mine === session) accountsError = (e as Error).message; // the last list stays
     }
   }
   async function selectAccount(id: string) {
     remember(id);
     query = '';
+    error = '';
+    const last = api.overview.seen(id);
+    if (last) show(last);
     if (route === 'accounts') location.hash = '#/';
     await load();
   }
@@ -128,6 +142,10 @@
       if (el) { el.style.animation = 'none'; void el.offsetWidth; el.style.animation = ''; }
     }
   }
+  // Together with the page's data, not after it.
+  $effect.pre(() => LAZY[route]?.load());
+  $effect(() => { if (data?.setupDone === false) setupPage.load(); });
+
   type NavItem = { route: Route; href: string; label: string; icon: IconName; group: 'monitor' | 'track' | 'config'; multiOnly?: boolean };
   const NAV_ALL: NavItem[] = [
     { route: 'accounts', href: '#/accounts', label: 'Accounts', icon: 'grid', group: 'monitor', multiOnly: true },
@@ -149,7 +167,7 @@
 
   const navBadge = $derived.by((): Partial<Record<Route, { text: string; tone: 'crit' | 'warn' | 'muted'; title: string }>> => {
     const out: Partial<Record<Route, { text: string; tone: 'crit' | 'warn' | 'muted'; title: string }>> = {};
-    const open = data?.findings ?? [];
+    const open = (showing && data?.findings) || [];
     const attention = open.filter((f) => f.severity === 'critical' || f.severity === 'warning');
     if (attention.length) {
       const hasCrit = attention.some((f) => f.severity === 'critical');
@@ -181,14 +199,22 @@
     if (view !== 'login') await readOverview();
   }
 
+  /** Puts an overview on the page, with its own time: it can be one this tab got a while ago. */
+  function show(overview: OverviewData) {
+    data = overview;
+    loadedAt = answeredAt(overview);
+  }
+
   async function readOverview() {
     const mine = session;
     const asked = selected;
+    triedAt = clock = Date.now();
     try {
       const overview = await api.overview(asked ?? undefined);
       // The session ended meanwhile, or another account was picked: that one's answer is on its way.
       if (mine !== session || asked !== selected) return;
-      data = overview;
+      show(overview);
+      error = '';
       if (overview.account && overview.account.id !== selected) remember(overview.account.id);
       view = 'ready';
       if (overview.accountCount > 1) loadAccounts();
@@ -200,10 +226,34 @@
       if (e instanceof ApiError && e.status === 401) signedOut();
       else {
         error = (e as Error).message;
-        view = 'error';
+        // One failed refresh does not take away what is on the page, nor settings that are not saved yet.
+        if (!data) view = 'error';
       }
     }
   }
+
+  // ---- A tab that was left open: when it is looked at again and a newer scan is due, it refreshes.
+  /** When the server gave what is on the page. */
+  let loadedAt = $state(0);
+  /** When it was last asked, also when that failed: not again on every glance. */
+  let triedAt = 0;
+  /** The time the ages in the page frame are counted to. Without it they stay as first drawn while nothing else changes. */
+  let clock = $state(Date.now());
+  $effect(() => {
+    const timer = setInterval(() => (clock = Date.now()), 60_000);
+    return () => clearInterval(timer);
+  });
+  function onVisible() {
+    if (document.visibilityState !== 'visible') return;
+    const now = (clock = Date.now());
+    if (view !== 'ready' || !data) return;
+    const scanDue = !data.lastScanAt || now - Date.parse(data.lastScanAt) > interval * 60_000;
+    if (scanDue && now - triedAt > 5 * 60_000) void load();
+  }
+
+  // ---- Answers from this browser's offline copies, also when the browser believes it is online.
+  let copyFrom = $state<string | null>(null);
+  onAnswerFrom((storedAt) => (copyFrom = storedAt));
 
   async function scanNow() {
     const mine = session;
@@ -213,7 +263,7 @@
       const r = await api.scan(selected ?? undefined);
       if (mine !== session) return;
       const parts = r.skipped
-        ? ['A scan just ran, so this one was skipped.']
+        ? ['A scan is running or has just finished, so this one was skipped. Try again in a few minutes.']
         : [
             `Scanned ${num(r.workers)} Workers, ${num(r.findings)} open ${r.findings === 1 ? 'finding' : 'findings'}, ${num(r.subrequests)} API calls.`,
             ...(r.detailRemaining ? [`${num(r.detailRemaining)} Workers still need a detailed look; the next scans finish them.`] : []),
@@ -256,9 +306,10 @@
   async function mute(check: string) {
     const mine = session;
     try {
-      const current = config ?? (await api.config());
+      // Asked again: the copy this page holds may be older than a change made in another tab.
+      const current = await api.config();
       if (mine !== session) return;
-      const saved = await api.saveConfig({ ...current, mutedChecks: [...new Set([...(current.mutedChecks ?? []), check])] });
+      const saved = await api.saveConfig({ ...current, mutedChecks: [...new Set([...(current.mutedChecks ?? []), check])] }, 'keep', current);
       if (mine !== session) return;
       config = saved;
       notice = { text: 'Check turned off. Turn it back on in Settings › Checks.', tone: 'ok' };
@@ -278,13 +329,22 @@
   // ---- The end of a session, however it ends: nothing of the fleet stays in this browser.
   /** Counts session ends, so that an answer asked for before one is dropped when it arrives. */
   let session = 0;
+  /** The browser refused to delete its offline copies of what was on the page. */
+  let copiesLeft = $state(false);
+  const COPIES_LEFT = "This browser did not let Ambersight delete its offline copies. Clear this site's data in the browser's settings.";
   function signedOut(message?: string) {
     session++;
     closeSession();
-    void clearOfflineCopies();
+    const hadData = data !== null;
+    void clearOfflineCopies().then((cleared) => { if (hadData && !cleared) copiesLeft = true; });
+    // The check at the start failed, so how one can sign in here is not known yet.
+    if (!sessionKnown) void api.session().then(applySession, () => {});
     try { forgetFleetData(localStorage); } catch {}
     selected = null;
     accounts = null;
+    accountsError = '';
+    copyFrom = null;
+    error = '';
     data = null;
     config = null;
     notice = null;
@@ -328,12 +388,15 @@
   }
   function signedIn() {
     session++;
+    copiesLeft = false;
     markSignOutPending(false);
     void api.session().then(applySession, () => {});
     return readOverview();
   }
   /** Keeps what the pages need to know about signing in current. */
+  let sessionKnown = false;
   function applySession(s: Awaited<ReturnType<typeof api.session>> | null) {
+    if (s) sessionKnown = true;
     turnstileSiteKey = s?.turnstileSiteKey ?? null;
     signInWays = s?.signIn ?? { passkeys: false, link: false };
     auth.passkeys = signInWays.passkeys;
@@ -356,7 +419,7 @@
   const GO: Record<string, string> = { o: '#/', a: '#/analytics', f: '#/findings', t: '#/timeline', r: '#/resources', p: '#/packages', s: '#/settings' };
   const commands = $derived.by((): Command[] => [
     ...NAV.map((n) => ({ id: `page-${n.route}`, label: n.label, hint: 'Page', icon: n.icon, run: () => (location.hash = n.href) })),
-    ...(data?.workers ?? []).map((w) => ({
+    ...((showing && data?.workers) || []).map((w) => ({
       id: `w-${w.name}`, label: w.name, icon: 'worker' as const,
       hint: [w.topFinding?.severity, ...w.groups].filter(Boolean).join(' · ') || 'Worker',
       run: () => (location.hash = workerHref(w.name)),
@@ -436,15 +499,11 @@
       if (navigator.onLine) await finishSignOut();
       return;
     }
-    // No network: open the last copy the service worker kept, if there is a recent one.
-    if (!s && !navigator.onLine) {
-      offline = true;
-      await load();
-      return;
-    }
-    if (s?.authenticated) await load();
-    else if (s) signedOut();
-    else view = 'login';
+    // No answer about the session is not "signed out". The overview settles it: with the data, with a
+    // recent copy when the server cannot be reached, with the sign-in page, or with what went wrong.
+    if (!s) offline = !navigator.onLine;
+    if (!s || s.authenticated) await load();
+    else signedOut();
   });
 
   const searchable = $derived(route !== 'settings' && route !== 'worker');
@@ -454,13 +513,22 @@
   // An account that has not been scanned for 3 of its intervals: the cron may be detached.
   // Without the scan queue, one cron tick (every 15 min) scans one account.
   const interval = $derived(data?.features?.queue ? (config?.scanIntervalMinutes ?? 60) : Math.max(config?.scanIntervalMinutes ?? 60, (data?.accountCount ?? 1) * 15));
-  const stale = $derived(!!data?.lastScanAt && Date.now() - new Date(data.lastScanAt).getTime() > 3 * interval * 60_000);
+  const stale = $derived(showing && !!data?.lastScanAt && Date.now() - new Date(data.lastScanAt).getTime() > 3 * interval * 60_000);
 </script>
 
+{#snippet arriving(failed: boolean)}
+  {#if failed}
+    <div class="card empty"><p role="alert">This page could not be loaded. Ambersight may have been updated since this tab was opened.</p><button type="button" onclick={() => location.reload()}>Reload</button></div>
+  {:else}
+    <div class="card empty muted" aria-busy="true"><p>Loading…</p></div>
+  {/if}
+{/snippet}
+
+<svelte:document onvisibilitychange={onVisible} />
 <svelte:window onkeydown={onKey} onhashchange={onHash} ononline={() => { offline = false; if (signOutPending) finishSignOut(); else if (view === 'ready') load(); }} onoffline={() => (offline = true)} />
 
 {#if view === 'login'}
-  <Login onSignedIn={signedIn} message={loginMessage} {turnstileSiteKey} signIn={signInWays} onRetrySignOut={signOutPending ? finishSignOut : null} retrying={signingOut} />
+  <Login onSignedIn={signedIn} message={[loginMessage, copiesLeft ? COPIES_LEFT : ''].filter(Boolean).join(' ')} {turnstileSiteKey} signIn={signInWays} onRetrySignOut={signOutPending ? finishSignOut : null} retrying={signingOut} />
 {:else if view === 'link' && linkToken}
   <LinkSignIn token={linkToken} onSignedIn={() => linkDone(true)} onCancel={() => linkDone(false)} />
 {:else if view === 'loading'}
@@ -469,12 +537,18 @@
   <!-- Reachable without the overview, so that a setting that breaks it can be changed back. -->
   <main class="page">
     <div class="card empty"><p role="alert">The overview could not load: {error}</p><button onclick={load}>Try again</button></div>
-    <Settings workers={[]} groups={[]} account={selected} onAccountsChanged={load} onSaved={configSaved} onSignedOut={signedOut} onUnauthorized={() => signedOut()} />
+    {#if settingsPage.page}
+      {@const Settings = settingsPage.page}
+      <Settings workers={[]} groups={[]} account={selected} onAccountsChanged={load} onSaved={configSaved} onSignedOut={signedOut} onUnauthorized={() => signedOut()} />
+    {:else}{@render arriving(settingsPage.failed)}{/if}
   </main>
 {:else if view === 'error'}
   <main class="center"><p role="alert">{error}</p><button onclick={load}>Try again</button><a href="#/settings">Open Settings</a></main>
 {:else if data && data.setupDone === false}
-  <Setup onDone={load} onSignedOut={signedOut} onUnauthorized={() => signedOut()} />
+  {#if setupPage.page}
+    {@const Setup = setupPage.page}
+    <Setup onDone={load} onSignedOut={signedOut} onUnauthorized={() => signedOut()} />
+  {:else}<main class="center">{@render arriving(setupPage.failed)}</main>{/if}
 {:else if data}
   <header class="top">
     <div class="top-inner" class:multi>
@@ -483,7 +557,7 @@
         <label class="acct-switch" title="Account">
           <span class="sr-only">Account</span>
           <select value={selected ?? ''} onchange={(e) => selectAccount(e.currentTarget.value)}>
-            {#each accounts as a (a.id)}
+            {#each sortBy(accounts, (x) => x.label) as a (a.id)}
               <option value={a.id}>{a.label}{a.findings.critical ? ` · ${a.findings.critical} critical` : ''}</option>
             {/each}
           </select>
@@ -510,9 +584,11 @@
       {/if}
 
       <div class="scan" class:busy={scanning}>
-        <span class="scanned" title={data.lastScanAt ? `Last scan ${new Date(data.lastScanAt).toUTCString()}` : 'No scan yet'}>
-          <span class="live" class:stale={!data.lastScanAt}></span>{timeAgo(data.lastScanAt)}
-        </span>
+        {#if showing}
+          <span class="scanned" title={data.lastScanAt ? `Last scan ${new Date(data.lastScanAt).toUTCString()}` : 'No scan yet'}>
+            <span class="live" class:stale={!data.lastScanAt}></span>{timeAgo(data.lastScanAt, clock)}
+          </span>
+        {/if}
         <button type="button" class="scan-btn" onclick={scanNow} disabled={scanning} aria-live="polite">
           <span class="scan-icon" class:spin={scanning}><Icon name="refresh" size={16} /></span>
           <span>{scanning ? 'Scanning' : 'Scan now'}</span>
@@ -556,6 +632,22 @@
         <p class="banner-text">You are offline. This is the data from the last time these pages loaded, at most 7 days ago; it updates when you are back online. The Timeline and Worker pages need a connection.</p>
       </div>
     </div>
+  {:else if copyFrom}
+    <div class="banner">
+      <div class="banner-inner warn" role="status">
+        <Icon name="warning" size={18} />
+        <p class="banner-text">Ambersight's server cannot be reached. This page shows the copy this browser kept {timeAgo(copyFrom, clock)}.</p>
+        <button type="button" onclick={load}>Try again</button>
+      </div>
+    </div>
+  {:else if error && showing}
+    <div class="banner">
+      <div class="banner-inner warn" role="alert">
+        <Icon name="warning" size={18} />
+        <p class="banner-text">The overview could not be refreshed: {error} What you see is from {timeAgo(new Date(loadedAt).toISOString(), clock)}.</p>
+        <button type="button" onclick={load}>Try again</button>
+      </div>
+    </div>
   {/if}
   {#if data.update && dismissed !== data.update.latest}
     <div class="banner">
@@ -566,13 +658,13 @@
       </div>
     </div>
   {/if}
-  {#if data.scanHealth?.failures}
+  {#if showing && data.scanHealth?.failures}
     <div class="banner">
       <div class="banner-inner warn" role="alert">
         <Icon name="warning" size={18} />
         <p class="banner-text">
           The last {data.scanHealth.failures === 1 ? 'scan' : `${data.scanHealth.failures} scans`}{multi && data.account ? ` of ${data.account.label}` : ''} failed: {data.scanHealth.lastError}
-          The overview shows the data from the last scan that worked{data.lastScanAt ? ` (${timeAgo(data.lastScanAt)})` : ''}.
+          The overview shows the data from the last scan that worked{data.lastScanAt ? ` (${timeAgo(data.lastScanAt, clock)})` : ''}.
         </p>
       </div>
     </div>
@@ -580,7 +672,7 @@
     <div class="banner">
       <div class="banner-inner warn" role="status">
         <Icon name="warning" size={18} />
-        <p class="banner-text">No scan for {timeAgo(data.lastScanAt).replace(' ago', '')}. Check that Ambersight's Cron Trigger is still attached (<strong>Workers & Pages › ambersight › Settings › Trigger events</strong>), or press <strong>Scan now</strong>.</p>
+        <p class="banner-text">No scan for {timeAgo(data.lastScanAt, clock).replace(' ago', '')}. Check that Ambersight's Cron Trigger is still attached (<strong>Workers & Pages › ambersight › Settings › Trigger events</strong>), or press <strong>Scan now</strong>.</p>
       </div>
     </div>
   {/if}
@@ -596,27 +688,39 @@
 
   <main class="page">
     {#if route === 'accounts' && multi}
-      <Accounts {accounts} {selected} {query} onSelect={selectAccount} />
+      <Accounts {accounts} error={accountsError} onRetry={loadAccounts} {selected} {query} onSelect={selectAccount} />
     {:else if route === 'worker' && routeArg}
-      {#key `${routeArg}|${selected}`}
-        <Worker name={routeArg} params={routeParams} account={selected} onUnauthorized={() => signedOut()}
-          onAcknowledge={acknowledge} onSnooze={snooze} onRestore={restore} />
-      {/key}
+      {#if workerPage.page}
+        {@const Worker = workerPage.page}
+        {#key `${routeArg}|${selected}`}
+          <Worker name={routeArg} params={routeParams} account={selected} onUnauthorized={() => signedOut()}
+            onAcknowledge={acknowledge} onSnooze={snooze} onRestore={restore} />
+        {/key}
+      {:else}{@render arriving(workerPage.failed)}{/if}
     {:else if route === 'analytics'}
-      <Analytics params={routeParams} account={selected} {query} onUnauthorized={() => signedOut()} />
+      {#if analyticsPage.page}
+        {@const Analytics = analyticsPage.page}
+        <Analytics params={routeParams} account={selected} {query} onUnauthorized={() => signedOut()} />
+      {:else}{@render arriving(analyticsPage.failed)}{/if}
     {:else if route === 'findings'}
       <Findings params={routeParams} account={selected} {query} onUnauthorized={() => signedOut()} onChange={changed} />
     {:else if route === 'timeline'}
-      <Timeline groups={data.groups ?? []} {query} account={selected} onUnauthorized={() => signedOut()} />
+      <Timeline groups={(showing && data.groups) || []} {query} account={selected} onUnauthorized={() => signedOut()} />
     {:else if route === 'resources'}
       <Resources {query} account={selected} onUnauthorized={() => signedOut()} />
     {:else if route === 'packages'}
-      <Packages {query} account={selected} onUnauthorized={() => signedOut()} />
+      {#if packagesPage.page}
+        {@const Packages = packagesPage.page}
+        <Packages {query} account={selected} onUnauthorized={() => signedOut()} />
+      {:else}{@render arriving(packagesPage.failed)}{/if}
+    {:else if route === 'settings' && !settingsPage.page}
+      {@render arriving(settingsPage.failed)}
     {:else if route === 'settings'}
+      {@const Settings = settingsPage.page!}
       <Settings
         params={routeParams}
-        workers={data.workers.map((w) => w.name)}
-        groups={data.groups ?? []}
+        workers={showing ? data.workers.map((w) => w.name) : []}
+        groups={(showing && data.groups) || []}
         account={selected}
         accountCount={data.accountCount}
         features={data.features ?? null}
@@ -625,6 +729,12 @@
         onSignedOut={signedOut}
         onUnauthorized={() => signedOut()}
       />
+    {:else if !showing}
+      {#if error}
+        <div class="card empty"><p role="alert">{error}</p><button type="button" onclick={load}>Try again</button></div>
+      {:else}
+        <div class="card empty muted" aria-busy="true"><p>Loading this account…</p></div>
+      {/if}
     {:else}
       {#key selected}<SinceLastVisit account={selected} />{/key}
       <Overview {data} {query} scanInterval={config ? interval : null} mutedChecks={config?.mutedChecks ?? []} onAcknowledge={acknowledge} onSnooze={snooze} onBulk={bulk} onMute={mute} />
@@ -633,7 +743,7 @@
     {#if palette}<CommandPalette {commands} onClose={() => (palette = false)} />{/if}
 
     <footer class="foot muted">
-      Last scan {timeAgo(data.lastScanAt)} · Read-only · Runs in your own Cloudflare account ·
+      {#if showing}Last scan {timeAgo(data.lastScanAt, clock)} · {/if}Read-only · Runs in your own Cloudflare account ·
       <a href="https://github.com/jntegz/ambersight" target="_blank" rel="noopener noreferrer">Source (AGPL-3.0)</a>
       <br />Created by <a href="https://jantegze.com" target="_blank" rel="noopener">Jan Tegze</a>
     </footer>

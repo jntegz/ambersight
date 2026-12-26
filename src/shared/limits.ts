@@ -1,5 +1,6 @@
 // Cloudflare free-plan limits and Workers Paid list prices that Ambersight measures against.
-// Checked against the cloudflare-docs source (src/content/docs and partials) on 2026-11-10.
+// Limits checked against the cloudflare-docs source (src/content/docs and partials) on 2026-11-10,
+// prices and the daily AI allocation against the published pages on 2026-12-23.
 // `verified: false` marks a number or dataset that could not be confirmed there; those are read
 // defensively and shown as estimates.
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -46,6 +47,12 @@ export const FREE_DAILY: DailyQuota[] = [
 
 export const FREE_DAILY_REQUESTS = 100_000;
 
+/** How many the plan allows per account. null = far more than anyone needs to hear about. Paid accounts can ask for more Workers. */
+export const ACCOUNT_LIMITS: Record<'free' | 'paid', { workers: number; d1: number | null }> = {
+  free: { workers: 100, d1: 10 },
+  paid: { workers: 500, d1: null },
+};
+
 export type StorageKind = 'd1' | 'kv' | 'r2' | 'do';
 
 /** Storage caps. `perResource` is per database; `account` is the account total. null = no cap. */
@@ -70,14 +77,38 @@ export const LOGS = {
   freeGbPerDay: 0.5,
   paidIncludedGbPerCycle: 50,
   paidPerGb: 0.25,
+  /** Kept for seven days, so a day's volume counts as 7 / 30 of a GB-month per GB. */
+  retentionDays: 7,
+  paidIncludedStorageGb: 10,
+  paidStoragePerGb: 0.10,
   /** Not documented: an average Workers Logs event with default attributes. Used for estimates only. */
   bytesPerEventEstimate: 1_500,
   docs: `${D}/observability/pricing/`,
 };
 
+export interface PriceItem {
+  metric: QuotaMetric;
+  label: string;
+  /** Included per month. */
+  included: number;
+  perUnit: number;
+  /** Free each day instead: a quiet day does not make up for a busy one. */
+  freePerDay?: number;
+  /** What is past the included amount is billed in whole steps of this size. */
+  step?: number;
+}
+
+export interface StoragePrice {
+  label: string;
+  includedGb: number;
+  perGb: number;
+  /** Announced changes, oldest first. */
+  later?: { from: string; perGb: number }[];
+}
+
 /** Workers Paid list prices: included per month, then USD per unit. */
 export const PRICES = {
-  asOf: '2026-12-03',
+  asOf: '2026-12-23',
   base: 5,
   items: [
     { metric: 'workers.requests', label: 'Workers requests', included: 10e6, perUnit: 0.30 / 1e6 },
@@ -88,25 +119,34 @@ export const PRICES = {
     { metric: 'kv.write', label: 'KV writes', included: 1e6, perUnit: 5.0 / 1e6 },
     { metric: 'kv.delete', label: 'KV deletes', included: 1e6, perUnit: 5.0 / 1e6 },
     { metric: 'kv.list', label: 'KV lists', included: 1e6, perUnit: 5.0 / 1e6 },
-    { metric: 'do.requests', label: 'Durable Object requests', included: 1e6, perUnit: 0.15 / 1e6 },
+    // Durable Objects are the one product whose usage is rounded up to the next million before it is billed.
+    { metric: 'do.requests', label: 'Durable Object requests', included: 1e6, perUnit: 0.15 / 1e6, step: 1e6 },
     // Billed for 128 MB per object while it is active, or idle but unable to hibernate.
-    { metric: 'do.duration', label: 'Durable Object duration', included: 400_000, perUnit: 12.5 / 1e6 },
-    { metric: 'do.rowsRead', label: 'Durable Object rows read', included: 25e9, perUnit: 0.001 / 1e6 },
-    { metric: 'do.rowsWritten', label: 'Durable Object rows written', included: 50e6, perUnit: 1.0 / 1e6 },
+    { metric: 'do.duration', label: 'Durable Object duration', included: 400_000, perUnit: 12.5 / 1e6, step: 1e6 },
+    { metric: 'do.rowsRead', label: 'Durable Object rows read', included: 25e9, perUnit: 0.001 / 1e6, step: 1e6 },
+    { metric: 'do.rowsWritten', label: 'Durable Object rows written', included: 50e6, perUnit: 1.0 / 1e6, step: 1e6 },
     { metric: 'queues.ops', label: 'Queue operations', included: 1e6, perUnit: 0.40 / 1e6 },
     { metric: 'workflows.steps', label: 'Workflow steps', included: 500_000, perUnit: 0.80 / 100_000 },
-    // 10,000 neurons a day are free on Paid too: about 300,000 a month.
-    { metric: 'ai.neurons', label: 'Workers AI', included: 300_000, perUnit: 0.011 / 1_000 },
-  ] satisfies { metric: QuotaMetric; label: string; included: number; perUnit: number }[],
+    // 10,000 neurons are free on Paid too, each day until 00:00 UTC.
+    { metric: 'ai.neurons', label: 'Workers AI', included: 0, perUnit: 0.011 / 1_000, freePerDay: 10_000 },
+  ] satisfies PriceItem[] as PriceItem[],
   /** Storage, USD per GB-month after the included amount. */
   storage: {
     d1: { label: 'D1 storage', includedGb: 5, perGb: 0.75 },
     kv: { label: 'KV storage', includedGb: 1, perGb: 0.5 },
-    r2: { label: 'R2 storage', includedGb: 10, perGb: 0.015 },
+    // The new price comes on 15 March 2027 for an existing subscription, and already on 1 January
+    // for one started since. Which of the two an account has is not known here: the later date is used.
+    r2: { label: 'R2 storage', includedGb: 10, perGb: 0.015, later: [{ from: '2027-03-15', perGb: 0.0185 }] },
     do: { label: 'Durable Object storage', includedGb: 5, perGb: 0.2 },
-  } satisfies Record<StorageKind, { label: string; includedGb: number; perGb: number }>,
+  } satisfies Record<StorageKind, StoragePrice> as Record<StorageKind, StoragePrice>,
   docs: `${D}/workers/platform/pricing/`,
 };
+
+/** USD per GB-month past the included amount, on a day. */
+export function storagePrice(kind: StorageKind, on: Date): number {
+  const p = PRICES.storage[kind];
+  return p.later?.filter((l) => Date.parse(l.from) <= on.getTime()).at(-1)?.perGb ?? p.perGb;
+}
 
 /** USD per unit for a metric at list price, ignoring the included amount. */
 export function unitPrice(metric: QuotaMetric): number {

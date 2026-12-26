@@ -134,11 +134,12 @@ describe('log volume (per-GB pricing from 1 December 2026)', () => {
     expect(free.severity).toBe('warning');
     expect(free.message).toMatch(/stop being stored around \d\d:\d\d UTC/);
   });
-  it('estimates monthly GB per Worker, and the cost past 50 GB on Paid', () => {
+  it('estimates monthly GB per Worker, and the cost past what Paid includes', () => {
     const f = loggingFindings(base({ plan: 'paid', workers: [worker({ requests24h: 2_000_000 })], meta: [meta()] }));
     const one = f.find((x) => x.code === 'logs-full-sampling')!;
     expect(one.evidence.estimatedGbPerMonth).toBe(90);
-    expect(one.message).toContain('$10.00 a month');
+    // 40 GB taken in past the 50, $10.00, and 11 GB kept past the 10, $1.10.
+    expect(one.message).toContain('$11.10 a month');
   });
 });
 

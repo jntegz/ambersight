@@ -63,8 +63,8 @@ const opsSpike = (k: string): CheckHelp => ({
 });
 
 const newBurst = (k: string): CheckHelp => ({
-  what: `This ${KIND[k].name} is new (less than 3 days old) and already had over 100,000 ${KIND[k].ops} in one hour.`,
-  why: 'Ambersight normally compares with past hours, which a new resource does not have yet. A very busy first hour is often a loop.',
+  what: `This ${KIND[k].name} is new (less than 3 days old) or was hardly used this week, and had over 100,000 ${KIND[k].ops} in one hour.`,
+  why: 'Ambersight normally compares with past hours, which this one does not have yet. A sudden very busy hour is often a loop.',
   steps: [
     'If you just imported data or ran a migration on purpose, you can acknowledge this finding.',
     'If not, open the Worker that uses it (Workers & Pages) and look at its Observability tab for a call that repeats.',
@@ -126,6 +126,42 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
       'To stop a runaway Worker yourself, deploy a fix, roll back in Workers & Pages › your Worker › Deployments, or set a CPU limit in its Settings. Ambersight never changes your Workers.',
     ],
   },
+  'budget:spend-limit-workers': {
+    what: 'Your account has a spending limit (or a spending e-mail alert) for Workers in Cloudflare\'s billing settings, and this month\'s spend is close to it or past it.',
+    why: 'When a spending limit is reached, Cloudflare stops every Worker in the account until the next billing period: websites, scheduled jobs and queues. Ambersight stops too if it runs in this account. An e-mail alert stops nothing.',
+    steps: [
+      'Open Analytics › Cost to see which Workers and which days cost most.',
+      'If something runs away (a loop, a crawler), stop it first: deploy a fix or roll back.',
+      'If the spend is expected, raise the limit in the Cloudflare dashboard under Billing › Spend Management before it is reached. A change can take a few minutes.',
+    ],
+  },
+  'budget:spend-limit-durable-objects': {
+    what: 'Your account has a spending limit (or a spending e-mail alert) for Durable Objects in Cloudflare\'s billing settings, and this month\'s spend is close to it or past it.',
+    why: 'When a spending limit is reached, Cloudflare stops all Durable Objects in the account until the next billing period, and Workers that call them fail. An e-mail alert stops nothing.',
+    steps: [
+      'Open Analytics › Cost and look at Durable Object requests, duration and rows.',
+      'Look for alarms that keep setting the next alarm, and for objects kept awake by open connections or timers.',
+      'If the spend is expected, raise the limit in the Cloudflare dashboard under Billing › Spend Management before it is reached.',
+    ],
+  },
+  'budget:workers-count': {
+    what: 'Your account is close to the number of Workers its plan allows: 100 on Free, 500 on Paid.',
+    why: 'At the limit, a deploy that creates a new Worker fails. Updating the ones you have still works.',
+    steps: [
+      'Look in Zombies for Workers with no traffic, and delete the ones nobody uses.',
+      'Old staging and test Workers are the usual candidates.',
+      'On Paid you can ask Cloudflare for a higher limit: Manage account › Settings › Limits.',
+    ],
+  },
+  'budget:d1-count': {
+    what: 'Your account is close to the 10 D1 databases the Free plan allows.',
+    why: 'At the limit, you cannot create another database, and a deploy that needs a new one fails.',
+    steps: [
+      'Look in Zombies and on the Resources page for databases no Worker uses.',
+      'Export a database before you delete it, if you may need its data.',
+      'Workers Paid allows many more.',
+    ],
+  },
   'budget:free-daily-d1-rows-read': daily('database reads', '5 million rows read from D1 databases', 'look for the "D1 queries reading far more rows than they return" finding, which names the query.', [
     'A query that reads far more rows than it returns usually needs an index. Add one: CREATE INDEX idx_name ON table(column), for the columns in its WHERE clause.',
   ]),
@@ -179,7 +215,7 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
   'budget:storage-do-account': storage('Durable Object storage', '5 GB on Free', ['Clear the storage of objects you no longer use (storage.deleteAll() in your code).']),
   'budget:storage-r2-account': {
     what: 'Your R2 file storage is past the 10 GB that are free each month.',
-    why: 'R2 does not stop working: storage above 10 GB is billed (about $0.015 per GB per month).',
+    why: 'R2 does not stop working: storage above 10 GB is billed: $0.015 per GB per month, and $0.0185 from 15 March 2027 (from 1 January 2027 for subscriptions started since).',
     steps: [
       'Open R2 in the dashboard and check which bucket is largest.',
       'Delete files you no longer need, or add a lifecycle rule (bucket › Settings › Object lifecycle rules) that deletes old files automatically.',
@@ -244,8 +280,8 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     ],
   },
   'runaway:new-worker-burst': {
-    what: 'This Worker is new (less than 3 days old) and already got over 50,000 requests in one hour.',
-    why: 'Ambersight cannot compare a new Worker with its past yet. A very busy first hour is often a loop or a bot.',
+    what: 'This Worker is new (less than 3 days old) or had almost no traffic this week, and got over 50,000 requests in one hour.',
+    why: 'Ambersight has no usual hour to compare it with yet. A sudden very busy hour is often a loop or a bot.',
     steps: [
       'If you just launched it and expected the traffic, acknowledge the finding.',
       `If not, ${DASH.charAt(0).toLowerCase() + DASH.slice(1)} ${OBS}`,
@@ -255,7 +291,7 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
   // ---- Logs and D1 queries
   'usage:logs-full-sampling': {
     what: 'This busy Worker keeps a log of every single request (100% sampling).',
-    why: 'From 1 December 2026 Cloudflare bills logs per GB. Logging every request of a busy Worker can cost money, or use up the Free plan\'s daily log allowance.',
+    why: 'Since 1 December 2026 Cloudflare bills logs per GB. Logging every request of a busy Worker can cost money, or use up the Free plan\'s daily log allowance.',
     steps: [
       'Decide whether you need every request, or whether 1 in 10 (10%) is enough to spot problems.',
       'In your Wrangler config, set observability.head_sampling_rate, for example to 0.1 for 10%, and deploy again.',
@@ -276,6 +312,43 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
       'Look at the WHERE and ORDER BY parts of the query shown.',
       'Add an index on those columns, for example: npx wrangler d1 execute <database> --remote --command "CREATE INDEX idx_users_email ON users(email)".',
       'After the next day of data, this finding goes away if the index helped.',
+    ],
+  },
+  'usage:d1-missing-index': {
+    what: 'Cloudflare looked at the queries your database ran and suggests adding an index. The finding shows the exact statement.',
+    why: 'Without an index, the database reads whole tables to find a few rows. That is slow, and D1 counts (and on Paid, bills) every row it reads.',
+    steps: [
+      'Read the statement. Cloudflare\'s AI writes it and does not check it against your tables, so make sure the table and columns are right.',
+      'Try it on a copy or on your staging database first.',
+      'Add it to your migrations and apply them: npx wrangler d1 migrations apply <database> --remote.',
+      'Cloudflare drops a suggestion it does not repeat within 7 days, and this finding goes away with it.',
+    ],
+  },
+  'usage:queue-dead-letter': {
+    what: 'A dead-letter queue is where messages end up after every attempt to handle them failed. This one has messages waiting in it.',
+    why: 'Each one is work that was not done: an e-mail not sent, an order not processed. If no Worker reads the queue, Cloudflare deletes the messages when its retention period ends (24 hours on Free, usually 4 days on Paid).',
+    steps: [
+      'Open the logs of the Worker that reads the original queue and find the error.',
+      'Fix it and deploy.',
+      'Then send the messages to the original queue again: read them in Storage & databases › Queues › the queue › Messages, or attach a small consumer that does it.',
+    ],
+  },
+  'usage:queue-messages-lost': {
+    what: 'Messages in this queue failed every attempt, and because the queue has no dead-letter queue, Cloudflare deleted them.',
+    why: 'They are gone and the work in them was not done. As long as the error is there, more will follow.',
+    steps: [
+      'Open the logs of the Worker that reads this queue and find the error.',
+      'Create a queue for failed messages: npx wrangler queues create <name>-dlq.',
+      'Set it as dead_letter_queue of the consumer in the Wrangler config and deploy. From then on failed messages are kept.',
+    ],
+  },
+  'usage:queue-backlog': {
+    what: 'More messages arrive in this queue than are handled. The number waiting has at least doubled and grew every hour for 3 hours.',
+    why: 'Work gets done later and later. Messages that wait longer than the queue keeps them are deleted (24 hours on Free, usually 4 days on Paid).',
+    steps: [
+      'Look at the consumer\'s logs first: errors and retries are the usual reason.',
+      'If it works but is too slow, raise max_batch_size, or max_concurrency if you set one, in its Wrangler config.',
+      'If nothing reads the queue, attach a consumer or stop sending to it.',
     ],
   },
   'usage:logpush-on': {
@@ -335,7 +408,7 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
 
   // ---- Cron
   'cron:missed-runs': {
-    what: 'A scheduled job (Cron Trigger) ran fewer times than its schedule says it should have.',
+    what: 'A scheduled job (Cron Trigger) ran fewer times than its schedule says it should have. A single run skipped now and then by a job that runs every few minutes is not reported.',
     why: 'Whatever the job does (cleanups, reports, syncing data) is not happening.',
     steps: [
       `${DASH} Open Settings › Trigger events and check that the schedule is still there.`,
@@ -352,7 +425,7 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     ],
   },
   'cron:cron-cpu-near-limit': {
-    what: 'A scheduled job uses close to its CPU time limit: 10 ms on Free. On Paid it is 30 seconds by default, or the limit the Worker sets with limits.cpu_ms.',
+    what: 'A scheduled job uses close to its CPU time limit: 10 ms on Free. On Paid it is the limit the Worker sets with limits.cpu_ms, or by default 30 seconds (15 minutes for a job that runs at most once an hour).',
     why: 'A run that goes over the limit is cancelled half-way, so the job may be left unfinished.',
     steps: [
       'Split the job into smaller parts that each do less.',
@@ -438,6 +511,15 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     steps: [
       'If you do not use previews, add preview_urls = false to the Wrangler config and deploy.',
       'To fix all Workers at once: Workers & Pages › Protect all Workers › Enable Access › Previews only.',
+      SEES_ACCESS,
+    ],
+  },
+  'exposure:domain-previews': {
+    what: 'Previews of this Worker are switched on for one of your own domains: each preview answers on <name>.<your hostname>, for anyone.',
+    why: 'Previews can show unfinished code and test data. Unlike previews on workers.dev, these do not tell search engines to stay away, so they can turn up in Google.',
+    steps: [
+      'If you do not need them, set previews_enabled = false for the custom domain in the Wrangler config and deploy.',
+      'Or protect them: Workers & Pages › select the Worker › Access › Protect this Worker behind Access › Previews only.',
       SEES_ACCESS,
     ],
   },
@@ -579,7 +661,7 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
     ],
   },
   'security:dangling-pages': {
-    what: 'A DNS record on your domain points at a pages.dev site that no longer exists in your account.',
+    what: 'A DNS record on your domain points at a pages.dev address that no Pages project in your account has.',
     why: 'Anyone can create a Pages project with that free name and show their own content on your domain, for example a phishing page. This is called a subdomain takeover.',
     steps: [
       'Open your domain › DNS › Records and find the record shown in the finding.',
@@ -633,7 +715,7 @@ export const CHECK_HELP: Record<string, CheckHelp> = {
   },
   'packages:lockfile-unreadable': {
     what: 'Ambersight could not read the lockfile for this Worker from GitHub.',
-    why: 'Without it, Ambersight cannot tell you which package versions you use.',
+    why: 'Without it, Ambersight cannot tell you which package versions you use now. Findings from the last lockfile it could read stay until it can read one again.',
     steps: [
       'In Settings › Checks › Packages, check the repository (owner/name), the lockfile format (npm, pnpm, yarn or bun), the folder that holds the lockfile, any monorepo workspace folder, and the branch.',
       'Check that GITHUB_TOKEN has Contents: Read access to that repository, and that GITHUB_REPO_ALLOWLIST (if you set one) includes it.',

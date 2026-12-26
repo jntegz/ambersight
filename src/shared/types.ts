@@ -154,6 +154,8 @@ export interface TimelineEntry {
   author: string | null;
   /** This install does not record who makes changes (Settings › General). */
   authorNotRecorded?: true;
+  /** The oldest deploy listed, when there were more in the period than one answer holds. */
+  moreBefore?: true;
   message: string | null;
   source: string | null;
   groups: string[];
@@ -170,6 +172,8 @@ export interface SetupStatus {
   /** null = the token cannot read its own permissions, so scopes could not be checked. */
   writeScopes: string[] | null;
   readScopes: string[] | null;
+  /** Read permissions Ambersight has no use for. */
+  extraScopes: string[];
   /**
    * `to` is everyone DIGEST_TO allows; `operators` are the ones who get alerts and all-account mail.
    * `systemAlertUndelivered` is the UTC day a "scans are failing" alert last found no operator, while that is still so.
@@ -292,12 +296,16 @@ export interface WorkerPackages {
 export interface ResourcesView {
   /** False until the first inventory refresh and every Worker's bindings are in. */
   ready: boolean;
+  /** Workers whose bindings Cloudflare did not give when Ambersight asked. The others that are missing were not asked for yet. */
+  unreadWorkers?: string[];
   /** Days without operations after which bound storage counts as idle. */
   windowDays: number;
   resources: {
     kind: 'kv' | 'd1' | 'r2' | 'queues';
     id: string;
     name: string;
+    /** R2 only: the jurisdiction the bucket is in ("eu"). Another bucket can have the same name outside it. */
+    jurisdiction?: string;
     boundBy: string[];
     /** Used without a binding: a queue consumer or a dead-letter queue. */
     inUse: boolean;
@@ -447,7 +455,7 @@ export interface WorkerDetail {
   previewsEnabled: boolean | null;
   logsEnabled: boolean | null;
   entryPoints: string[];
-  bindings: { type: string; name: string; target?: string }[] | null;
+  bindings: { type: string; name: string; target?: string; jurisdiction?: string }[] | null;
   crons: string[];
   series: MetricPoint[];
   totals: MetricTotals;

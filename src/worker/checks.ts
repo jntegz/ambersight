@@ -7,6 +7,8 @@ import { DEFAULT_THRESHOLDS, defaultConfig, type Config, type Thresholds } from 
 import { FREE_DAILY, FREE_DAILY_REQUESTS, LOGS, STORAGE_LIMITS, unitPrice, type QuotaMetric, type StorageKind } from '../shared/limits';
 import { quoted } from '../shared/findings';
 import type { Finding, Severity } from '../shared/types';
+import { countFindings, queueFindings, spendFindings, type QueueFacts } from './accountLimits';
+import type { SpendPolicy } from './cf';
 import { hygieneFindings, type InventoryFacts } from './hygiene';
 import { withoutPerson } from './redact';
 import { changeFindings, type ChangeFacts } from './security';
@@ -24,7 +26,11 @@ export const FLOORS = {
   runawayMinSubrequests: 2_000,
   runawayMinOps: 1_000,
   runawayMinHistoryHours: 72,
+  /** Hours with traffic before a "usual hour" means anything. */
+  runawayMinActiveHours: 3,
   logsVolumeRequests: 10_000,
+  /** Runs an hour from which a single missed one is made up for by the next. */
+  cronOftenPerHour: 2,
   /** Idle loop: operations an hour, every hour, with almost no requests behind them. */
   idleMinOps: 2_000,
   idleOpsPerRequest: 100,
@@ -36,6 +42,8 @@ export { FREE_DAILY_REQUESTS };
 export const FREE_CPU_MS = 10;
 /** Default CPU time per scheduled run. On Paid a Worker can raise it with limits.cpu_ms (WorkerMeta.cpuLimitMs). */
 export const CRON_CPU_MS = { free: 10, paid: 30_000 };
+/** On Paid, for schedules with an hour or more between runs. */
+export const CRON_CPU_HOURLY_MS = 15 * 60_000;
 export const CRON_LIMIT = { free: 5, paid: 1_000 };
 /** Environment variables and secrets per Worker. */
 export const VARS_LIMIT = { free: 64, paid: 128 };
@@ -44,6 +52,8 @@ export interface HourPoint {
   hour: string;
   requests: number;
   errors: number;
+  cpuMs?: number;
+  subrequests?: number;
 }
 
 export interface WorkerStats {
@@ -63,7 +73,13 @@ export interface WorkerStats {
   hourlyMedianCpuUs7d: number;
   lastHourSubrequests: number;
   hourlyMedianSubrequests7d: number;
+  /** Hours since the Worker is known, with traffic or without. */
   historyHours: number;
+  /** Hours with traffic in the last 7 days that the last full one is compared with. The current run of busy hours is not among them. */
+  activeHours?: number;
+  /** The same for CPU time and for subrequests, whose busy hours can be others. Default: activeHours. */
+  cpuActiveHours?: number;
+  subrequestActiveHours?: number;
   /** Hourly requests and errors for the last 24 hours, oldest first. */
   hours24?: HourPoint[];
   /** Requests in the zombie window. */
@@ -81,7 +97,7 @@ export interface WorkerMeta {
   /** limits.cpu_ms from the Worker's settings; null or missing = the plan default. */
   cpuLimitMs?: number | null;
   /** null = settings not fetched yet. */
-  bindings: { type: string; name: string; target?: string }[] | null;
+  bindings: { type: string; name: string; target?: string; jurisdiction?: string }[] | null;
   workersDev: boolean | null;
   previewsEnabled: boolean | null;
   logsEnabled: boolean | null;
@@ -100,7 +116,15 @@ export interface CronStats {
   failures: number;
   /** Most recent expected slots that were missed or failed, back to back. */
   consecutiveBad?: number;
+  /** Scheduled runs in an hour that has any. */
+  perHour?: number;
+  /** The most runs missing in one hour. */
+  mostInHour?: number;
+  /** A schedule that does not run every hour, due in an hour that misses a run although others were due too. */
+  mayBe?: { hour: string; cron: string };
   cpuMaxMs?: number | null;
+  /** True when every schedule leaves an hour or more between its runs. */
+  hourlyAtMost?: boolean;
 }
 
 export interface ResourceStats {
@@ -111,7 +135,10 @@ export interface ResourceStats {
   script: string;
   lastHour: number;
   median7d: number;
+  /** Hours since its first operation in the last 7 days. */
   historyHours: number;
+  /** Hours with operations in the last 7 days that the last full one is compared with, without the current run of busy hours. */
+  activeHours?: number;
   /** Operations in each of the last 3 full hours, oldest first. */
   recentOps?: number[];
   /** Requests to the Workers bound to this resource in the same hours; null when none is known. */
@@ -142,6 +169,11 @@ export interface CheckInput {
   tokenScope?: { state: 'unexpected'; permissions: string[] } | { state: 'unverified' } | null;
   /** Deploys, audit log, Pages, certificates, DNS and D1 queries (security.ts). */
   changes?: ChangeFacts;
+  /** Cloudflare's spending limits, when read in the last days. */
+  spend?: SpendPolicy[];
+  /** Workers and D1 databases in the account; d1 is null until they have been listed. */
+  counts?: { workers: number; d1: number | null };
+  queues?: QueueFacts;
 }
 
 const DOCS = {
@@ -352,29 +384,36 @@ function costPerHour(kind: ResourceStats['kind'], ops: number): number {
   return metric[kind] ? ops * unitPrice(metric[kind]!) : 0;
 }
 
-/** Absolute floors for Workers and resources too new for the 5x baseline (under 72 hours of history). */
+/**
+ * Whether there is enough to compare an hour with: 72 hours since it is known, and traffic in a few
+ * of them. Everything else is held to an absolute number, so each Worker is watched one way or the other.
+ */
+const hasBaseline = (s: { historyHours: number; activeHours?: number }) =>
+  s.historyHours >= FLOORS.runawayMinHistoryHours && (s.activeHours ?? Infinity) >= FLOORS.runawayMinActiveHours;
+
+/** Absolute floors for Workers and resources too new, or too quiet until now, for the 5x baseline. */
 export function burstFindings(input: CheckInput, tf: (n: string) => Thresholds): Finding[] {
   const out: Finding[] = [];
   const t = input.config?.thresholds ?? DEFAULT_THRESHOLDS;
   const sev: Severity = input.plan === 'paid' ? 'critical' : 'warning';
   for (const w of input.workers) {
-    if (w.historyHours >= FLOORS.runawayMinHistoryHours) continue;
+    if (hasBaseline(w)) continue;
     const limit = tf(w.name).newWorkerHourlyRequests;
     if (w.lastHourRequests < limit) continue;
     const cost = input.plan === 'paid' ? w.lastHourRequests * unitPrice('workers.requests') + (w.lastHourCpuUs / 1000) * unitPrice('workers.cpuMs') : 0;
     out.push(finding(
       'runaway', w.name, 'new-worker-burst', sev,
-      `This Worker is new and served ${fmt(w.lastHourRequests)} requests in the last hour.${cost >= 0.01 ? ` About $${cost.toFixed(2)} an hour at list price.` : ''}`,
+      `This Worker ${w.historyHours < FLOORS.runawayMinHistoryHours ? 'is new' : 'had almost no traffic this week until this rise,'} and served ${fmt(w.lastHourRequests)} requests in the last hour.${cost >= 0.01 ? ` About $${cost.toFixed(2)} an hour at list price.` : ''}`,
       { lastHour: w.lastHourRequests, threshold: limit, historyHours: w.historyHours },
       'It has too little history for the usual comparison. If this traffic is not expected, look for a loop, a retry storm or a crawler.',
       DOCS.budget,
     ));
   }
   for (const r of input.resources ?? []) {
-    if (r.historyHours >= FLOORS.runawayMinHistoryHours || r.lastHour < t.newResourceHourlyOps) continue;
+    if (hasBaseline(r) || r.lastHour < t.newResourceHourlyOps) continue;
     out.push(finding(
       'usage', r.script, `new-resource-burst-${r.kind}-${r.resource}`, sev,
-      `${r.label} is new and had ${fmt(r.lastHour)} operations in the last hour.`,
+      `${r.label} is new, or was hardly used this week until this rise, and had ${fmt(r.lastHour)} operations in the last hour.`,
       { resource: r.label, lastHour: r.lastHour, threshold: t.newResourceHourlyOps },
       'It has too little history for the usual comparison. If this is not expected, look for a loop writing or reading in a hot path.',
       DOCS.pricing,
@@ -382,6 +421,15 @@ export function burstFindings(input: CheckInput, tf: (n: string) => Thresholds):
   }
   return out;
 }
+
+/**
+ * A Worker's usual error rate, from the 6 days before the last 24 hours. Null without enough
+ * requests to tell. No errors at all count as one: the rate is then below what that many requests
+ * can show, not zero.
+ */
+const usualErrorRate = (w: WorkerStats) => (w.requestsPrev >= FLOORS.errorMinRequests ? Math.max(w.errorsPrev, 1) / w.requestsPrev : null);
+/** The rate from which errors are unusual for this Worker. */
+const unusualErrorRate = (w: WorkerStats, t: Thresholds) => Math.max((usualErrorRate(w) ?? Infinity) * t.errorBaselineMultiplier, FLOORS.errorBaselineMinRate);
 
 export function errorFindings(input: CheckInput, tf: (n: string) => Thresholds): Finding[] {
   const out: Finding[] = [];
@@ -401,15 +449,14 @@ export function errorFindings(input: CheckInput, tf: (n: string) => Thresholds):
           DOCS.errors,
         ));
       }
-      const baseline = w.requestsPrev >= FLOORS.errorMinRequests ? w.errorsPrev / w.requestsPrev : 0;
-      if (
-        !flagged && baseline > 0 && rate >= baseline * t.errorBaselineMultiplier &&
-        rate >= FLOORS.errorBaselineMinRate && w.errors24h >= FLOORS.errorBaselineMinErrors
-      ) {
+      if (!flagged && rate >= unusualErrorRate(w, t) && w.errors24h >= FLOORS.errorBaselineMinErrors) {
+        const usual = w.errorsPrev / w.requestsPrev;
         out.push(finding(
           'errors', w.name, 'error-baseline', 'warning',
-          `The error rate is ${pct(rate)}, ${Math.round(rate / baseline)}x this Worker's usual ${pct(baseline)}.`,
-          { errors: w.errors24h, requests: w.requests24h, usualRate: pct(baseline) },
+          usual
+            ? `The error rate is ${pct(rate)}, ${Math.round(rate / usual)}x this Worker's usual ${pct(usual)}.`
+            : `The error rate is ${pct(rate)}. This Worker had no errors in the 6 days before.`,
+          { errors: w.errors24h, requests: w.requests24h, usualRate: pct(usual) },
           'Something changed: check recent deploys and the most frequent exception in Workers Observability.',
           DOCS.errors,
         ));
@@ -452,15 +499,14 @@ export function errorFindings(input: CheckInput, tf: (n: string) => Thresholds):
 export function runawayFindings(input: CheckInput, tf: (n: string) => Thresholds): Finding[] {
   const out: Finding[] = [];
   for (const w of input.workers) {
-    if (w.historyHours < FLOORS.runawayMinHistoryHours) continue;
     const t = tf(w.name);
-    const metrics: [string, string, number, number, number, (n: number) => string][] = [
-      ['traffic-spike', 'Requests', w.lastHourRequests, w.hourlyMedian7d, FLOORS.runawayMinRequests, fmt],
-      ['cpu-spike', 'CPU time', w.lastHourCpuUs / 1000, w.hourlyMedianCpuUs7d / 1000, FLOORS.runawayMinCpuMs, (n) => `${fmt(n / 1000)} s`],
-      ['subrequest-spike', 'Subrequests', w.lastHourSubrequests, w.hourlyMedianSubrequests7d, FLOORS.runawayMinSubrequests, fmt],
+    const metrics: [string, string, number, number, number | undefined, number, (n: number) => string][] = [
+      ['traffic-spike', 'Requests', w.lastHourRequests, w.hourlyMedian7d, w.activeHours, FLOORS.runawayMinRequests, fmt],
+      ['cpu-spike', 'CPU time', w.lastHourCpuUs / 1000, w.hourlyMedianCpuUs7d / 1000, w.cpuActiveHours ?? w.activeHours, FLOORS.runawayMinCpuMs, (n) => `${fmt(n / 1000)} s`],
+      ['subrequest-spike', 'Subrequests', w.lastHourSubrequests, w.hourlyMedianSubrequests7d, w.subrequestActiveHours ?? w.activeHours, FLOORS.runawayMinSubrequests, fmt],
     ];
-    for (const [code, label, last, usual, floor, show] of metrics) {
-      if (last < floor) continue;
+    for (const [code, label, last, usual, activeHours, floor, show] of metrics) {
+      if (last < floor || !hasBaseline({ historyHours: w.historyHours, activeHours })) continue;
       const ratio = last / Math.max(usual, 1);
       if (ratio < t.runawayMultiplier) continue;
       const extra = input.plan === 'paid'
@@ -484,7 +530,7 @@ export function resourceFindings(input: CheckInput): Finding[] {
   const names = { d1: 'D1 queries', kv: 'KV operations', r2: 'R2 operations', do: 'Durable Object requests', queues: 'Queue operations' };
   const out: Finding[] = [];
   for (const r of input.resources ?? []) {
-    if (r.historyHours < FLOORS.runawayMinHistoryHours || r.lastHour < FLOORS.runawayMinOps) continue;
+    if (!hasBaseline(r) || r.lastHour < FLOORS.runawayMinOps) continue;
     const ratio = r.lastHour / Math.max(r.median7d, 1);
     if (ratio < t.runawayMultiplier) continue;
     out.push(finding(
@@ -521,7 +567,10 @@ export function loggingFindings(input: CheckInput): Finding[] {
       LOGS.docs,
     ));
   }
-  const paidExtra = input.plan === 'paid' ? Math.max(0, totalGb * 30 - LOGS.paidIncludedGbPerCycle) * LOGS.paidPerGb : 0;
+  // Ingestion per month, and what the week that is kept takes up.
+  const paidExtra = input.plan === 'paid'
+    ? Math.max(0, totalGb * 30 - LOGS.paidIncludedGbPerCycle) * LOGS.paidPerGb + Math.max(0, totalGb * LOGS.retentionDays - LOGS.paidIncludedStorageGb) * LOGS.paidStoragePerGb
+    : 0;
   for (const m of input.meta ?? []) {
     const s = stats.get(m.name);
     if (m.logsEnabled && (m.samplingRate ?? 1) >= 1 && (s?.requests24h ?? 0) >= FLOORS.logsVolumeRequests) {
@@ -530,10 +579,10 @@ export function loggingFindings(input: CheckInput): Finding[] {
       const cost = paidExtra * share;
       out.push(finding(
         'usage', m.name, 'logs-full-sampling', 'info',
-        `Logs are on at 100% sampling for ${fmt(s!.requests24h)} requests a day, an estimated ${gbMonth.toFixed(1)} GB a month.${cost >= 0.5 ? ` About $${cost.toFixed(2)} a month past the included 50 GB.` : ''}`,
+        `Logs are on at 100% sampling for ${fmt(s!.requests24h)} requests a day, an estimated ${gbMonth.toFixed(1)} GB a month.${cost >= 0.5 ? ` About $${cost.toFixed(2)} a month past what is included.` : ''}`,
         { samplingRate: '100%', requests24h: s!.requests24h, estimatedGbPerMonth: Number(gbMonth.toFixed(1)) },
         input.plan === 'paid'
-          ? 'From 1 December 2026 logs and traces are billed per GB: 50 GB a month included, then $0.25 per GB. Lower head_sampling_rate if you do not need every request.'
+          ? 'Since 1 December 2026 logs and traces are billed: 50 GB a month included, then $0.25 per GB, and 10 GB of storage, then $0.10 per GB a month. Lower head_sampling_rate if you do not need every request.'
           : 'From 1 December 2026 the Free plan stores 0.5 GB of logs a day for the whole account. Lower head_sampling_rate if you do not need every request.',
         DOCS.observability,
       ));
@@ -551,17 +600,24 @@ export function loggingFindings(input: CheckInput): Finding[] {
   return out;
 }
 
+/**
+ * Single runs that Cloudflare skips now and then. On a live account that was 1 run in 400 to 1 in 3,000,
+ * never two in one hour. With the next run half an hour away at most, there is nothing to repair.
+ */
+const missedInPassing = (c: CronStats, missed: number) =>
+  !c.mayBe && (c.perHour ?? 0) >= FLOORS.cronOftenPerHour && (c.mostInHour ?? missed) <= 1 && missed <= Math.max(1, Math.floor(c.expected / 100));
+
 export function cronFindings(input: CheckInput): Finding[] {
   const out: Finding[] = [];
   const t = input.config?.thresholds ?? DEFAULT_THRESHOLDS;
   for (const c of input.crons ?? []) {
     const missed = Math.max(0, c.expected - c.observed);
     const consecutive = c.consecutiveBad ?? missed + c.failures;
-    if (missed > 0) {
+    if (missed > 0 && !missedInPassing(c, missed)) {
       out.push(finding(
         'cron', c.name, 'missed-runs', missed >= 2 && consecutive >= 2 ? 'critical' : 'warning',
-        `${missed} scheduled run${missed === 1 ? ' was' : 's were'} missed in the last 24 hours.`,
-        { expected: c.expected, observed: c.observed, inARow: consecutive },
+        `${missed} scheduled run${missed === 1 ? ' was' : 's were'} missed in the last 24 hours.${c.mayBe ? ` One was missing in the hour from ${c.mayBe.hour.slice(11, 16)} UTC, when a less frequent schedule was due too: it may have been that one.` : ''}`,
+        { expected: c.expected, observed: c.observed, inARow: consecutive, ...(c.mayBe ? { mayBe: c.mayBe.cron } : {}) },
         'Check the Cron Trigger is still attached and the scheduled() handler is deployed.',
         DOCS.cron,
       ));
@@ -577,13 +633,14 @@ export function cronFindings(input: CheckInput): Finding[] {
     }
     // On Paid the Worker's own limits.cpu_ms applies when it sets one; the Free plan's 10 ms is fixed.
     const own = input.plan === 'paid' ? input.meta?.find((m) => m.name === c.name)?.cpuLimitMs : null;
-    const limit = own ?? CRON_CPU_MS[input.plan];
+    const hourly = input.plan === 'paid' && c.hourlyAtMost === true;
+    const limit = own ?? (hourly ? CRON_CPU_HOURLY_MS : CRON_CPU_MS[input.plan]);
     if (c.cpuMaxMs != null && c.cpuMaxMs >= limit * t.cpuShareWarn) {
       out.push(finding(
         'cron', c.name, 'cron-cpu-near-limit', 'warning',
         `A scheduled run used ${c.cpuMaxMs.toFixed(1)} ms of CPU, close to the ${fmt(limit)} ms limit.`,
         { cpuMaxMs: Number(c.cpuMaxMs.toFixed(1)), limitMs: limit },
-        input.plan === 'paid' && own == null
+        input.plan === 'paid' && own == null && !hourly
           ? 'Runs above the limit are cancelled. This is the default limit: raise limits.cpu_ms in the Worker\'s config (up to 5 minutes), split the job into smaller steps or move it to a Queue.'
           : 'Runs above the limit are cancelled. Split the job into smaller steps or move it to a Queue.',
         DOCS.limits,
@@ -627,7 +684,10 @@ export function correlateDeploys(findings: Finding[], input: CheckInput, tf: (n:
     const m = meta.get(f.script);
     if (!m?.deployments.length) return f;
     const t = tf(f.script);
-    const start = f.module === 'runaway' ? lastFullHour : problemStart(stats.get(f.script)?.hours24 ?? [], t.errorWarn);
+    const s = stats.get(f.script);
+    const hours = s?.hours24 ?? [];
+    const start = f.module === 'runaway' ? (s ? spikeStart(f.code, s, t, lastFullHour) : lastFullHour)
+      : problemStart(hours, f.code === 'error-baseline' && s ? unusualErrorRate(s, t) : t.errorWarn);
     if (start == null) return f;
     const windowMs = t.deployWindowMinutes * 60_000;
     const deploy = m.deployments
@@ -645,6 +705,22 @@ export function correlateDeploys(findings: Finding[], input: CheckInput, tf: (n:
       action: `Compare the deploy of ${deploy.createdOn.slice(0, 16).replace('T', ' ')} UTC with the one before it, or roll back. ${f.action}`,
     };
   });
+}
+
+/** Start (ms) of a spike that lasted through the last full hour: the first of the hours in a row above its bar. */
+function spikeStart(code: string, s: WorkerStats, t: Thresholds, lastFullHour: number): number {
+  const spikes: Record<string, [(h: HourPoint) => number, number]> = {
+    'traffic-spike': [(h) => h.requests, Math.max(s.hourlyMedian7d * t.runawayMultiplier, FLOORS.runawayMinRequests)],
+    'cpu-spike': [(h) => h.cpuMs ?? 0, Math.max((s.hourlyMedianCpuUs7d / 1000) * t.runawayMultiplier, FLOORS.runawayMinCpuMs)],
+    'subrequest-spike': [(h) => h.subrequests ?? 0, Math.max(s.hourlyMedianSubrequests7d * t.runawayMultiplier, FLOORS.runawayMinSubrequests)],
+    'new-worker-burst': [(h) => h.requests, t.newWorkerHourlyRequests],
+  };
+  const spike = spikes[code];
+  let start = lastFullHour;
+  if (!spike) return start;
+  const at = new Map((s.hours24 ?? []).map((h) => [Date.parse(h.hour), h]));
+  for (let h = at.get(start - 3_600_000); h && spike[0](h) >= spike[1]; h = at.get(start - 3_600_000)) start -= 3_600_000;
+  return start;
 }
 
 /** Start (ms) of the trailing run of hours with an error rate at or above `rate`. */
@@ -669,6 +745,9 @@ export function runChecks(input: CheckInput): Finding[] {
       ...runawayFindings(input, tf), ...burstFindings(input, tf), ...resourceFindings(input), ...idleLoopFindings(input), ...loggingFindings(input),
     );
   }
+  if (m.usage && input.counts) out.push(...countFindings(input.plan, input.counts));
+  if (m.usage && input.queues) out.push(...queueFindings(input.now, input.queues));
+  if (m.cost && input.plan === 'paid' && input.spend) out.push(...spendFindings(input.now, input.spend));
   // Ambersight's own health cannot be switched off.
   out.push(...healthFindings(input));
   if (m.errors) out.push(...errorFindings(input, tf));
@@ -680,7 +759,7 @@ export function runChecks(input: CheckInput): Finding[] {
 }
 
 /** Hours before a spike or error in which a change counts as its likely cause. */
-const CONTEXT_HOURS = 6;
+export const CONTEXT_HOURS = 6;
 
 /**
  * Anomalies that no deploy explains get the change that came just before them, when there was one:

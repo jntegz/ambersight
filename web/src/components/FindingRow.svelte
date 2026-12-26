@@ -25,9 +25,16 @@
   const item = $derived('lastSeen' in finding ? finding : null);
   let history = $state<FindingEvent[] | null>(null);
   let historyOpen = $state(false);
+  let historyError = $state('');
   async function toggleHistory() {
     historyOpen = !historyOpen;
-    if (historyOpen && !history) history = await api.history(finding.id).catch(() => []);
+    if (!historyOpen || history) return;
+    historyError = '';
+    try {
+      history = await api.history(finding.id);
+    } catch (e) {
+      historyError = (e as Error).message;
+    }
   }
   const EVENT: Record<FindingEvent['kind'], string> = {
     opened: 'Opened', reopened: 'Reopened', escalated: 'Got worse', eased: 'Eased', resolved: 'Resolved',
@@ -119,7 +126,7 @@
   </div>
   {#if historyOpen}
     <ol class="history" aria-label="History of this finding">
-      {#if !history}<li class="muted">Loading…</li>{:else if !history.length}<li class="muted">No history recorded yet.</li>{/if}
+      {#if historyError}<li role="alert">The history could not be read: {historyError}</li>{:else if !history}<li class="muted">Loading…</li>{:else if !history.length}<li class="muted">No history recorded yet.</li>{/if}
       {#each history ?? [] as h, i (i)}
         <li><span class="ev {h.kind}">{EVENT[h.kind] ?? h.kind}</span>{#if h.severity && (h.kind === 'opened' || h.kind === 'reopened' || h.kind === 'escalated' || h.kind === 'eased')}<span class="muted"> as {h.severity}</span>{/if}<time class="muted num" datetime={h.at}>{new Date(h.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC</time></li>
       {/each}

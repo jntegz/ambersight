@@ -50,6 +50,18 @@ export function quotaRollup(db: D1Database, account: string, from: string, to: s
   ).bind(account, from, to);
 }
 
+/** Folds hourly operations per storage resource into daily totals, from one midnight to another. */
+export function resourceRollup(db: D1Database, account: string, from: string, to: string): D1PreparedStatement {
+  return db.prepare(
+    `INSERT INTO resource_daily (account, kind, resource, day, ops, rows_read, rows_written, reads, writes, deletes, lists, peak_ops)
+     SELECT account, kind, resource, substr(hour, 1, 10), COALESCE(SUM(ops), 0), SUM(rows_read), SUM(rows_written), SUM(reads), SUM(writes),
+       SUM(deletes), SUM(lists), COALESCE(MAX(ops), 0)
+     FROM resource_hourly WHERE account = ?1 AND hour >= ?2 AND hour < ?3 GROUP BY kind, resource, substr(hour, 1, 10)
+     ON CONFLICT(account, kind, resource, day) DO UPDATE SET ops = excluded.ops, rows_read = excluded.rows_read, rows_written = excluded.rows_written,
+       reads = excluded.reads, writes = excluded.writes, deletes = excluded.deletes, lists = excluded.lists, peak_ops = excluded.peak_ops`,
+  ).bind(account, from, to);
+}
+
 /** Statements that fold the given days of hourly rows into the daily tables (upserts, so a rerun is harmless). */
 export function rollupStatements(db: D1Database, account: string, days: string[]): D1PreparedStatement[] {
   if (!days.length) return [];
@@ -71,14 +83,7 @@ export function rollupStatements(db: D1Database, account: string, days: string[]
          exceeded_memory = excluded.exceeded_memory, cpu_p99_max = excluded.cpu_p99_max, active_hours = excluded.active_hours,
          cpu_p50 = excluded.cpu_p50, wall_p50 = excluded.wall_p50, wall_p99_max = excluded.wall_p99_max`,
     ).bind(account, from, to),
-    db.prepare(
-      `INSERT INTO resource_daily (account, kind, resource, day, ops, rows_read, rows_written, reads, writes, deletes, lists, peak_ops)
-       SELECT account, kind, resource, substr(hour, 1, 10), COALESCE(SUM(ops), 0), SUM(rows_read), SUM(rows_written), SUM(reads), SUM(writes),
-         SUM(deletes), SUM(lists), COALESCE(MAX(ops), 0)
-       FROM resource_hourly WHERE account = ?1 AND hour >= ?2 AND hour < ?3 GROUP BY kind, resource, substr(hour, 1, 10)
-       ON CONFLICT(account, kind, resource, day) DO UPDATE SET ops = excluded.ops, rows_read = excluded.rows_read, rows_written = excluded.rows_written,
-         reads = excluded.reads, writes = excluded.writes, deletes = excluded.deletes, lists = excluded.lists, peak_ops = excluded.peak_ops`,
-    ).bind(account, from, to),
+    resourceRollup(db, account, from, to),
     quotaRollup(db, account, from, to),
     db.prepare(
       `INSERT INTO cron_daily (account, script, day, runs, failures, cpu_max_ms)

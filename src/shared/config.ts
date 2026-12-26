@@ -245,7 +245,7 @@ function thresholds(v: unknown, path: string, partial: boolean): Partial<Thresho
   if (!isObj(v)) throw new ConfigError(`${path} must be an object.`);
   const out: Partial<Thresholds> = {};
   for (const [k, val] of Object.entries(v)) {
-    if (!(k in THRESHOLD_RANGES)) throw new ConfigError(`${path}.${k} is not a known threshold.`);
+    if (!Object.hasOwn(THRESHOLD_RANGES, k)) throw new ConfigError(`${path}.${k} is not a known threshold.`);
     out[k as keyof Thresholds] = num(val, THRESHOLD_RANGES[k as keyof Thresholds], `${path}.${k}`);
   }
   if (!partial) for (const k of Object.keys(THRESHOLD_RANGES)) if (!(k in out)) throw new ConfigError(`${path}.${k} is missing.`);

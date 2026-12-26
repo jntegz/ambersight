@@ -125,7 +125,8 @@ describe('retention for accounts that are no longer scanned', () => {
     stub();
     const batch = e.DB.batch.bind(e.DB);
     let fail = true;
-    e.DB.batch = ((s: D1PreparedStatement[]) => (fail && s.length > 15 && !JSON.stringify(s).includes('INSERT INTO workers') ? Promise.reject(new Error('busy')) : batch(s))) as typeof e.DB.batch;
+    // The clean-up is the batch that deletes and stores no Worker.
+    e.DB.batch = ((s: D1PreparedStatement[]) => (fail && s.length > 15 && JSON.stringify(s).includes('DELETE FROM') && !JSON.stringify(s).includes('INSERT INTO workers') ? Promise.reject(new Error('busy')) : batch(s))) as typeof e.DB.batch;
     vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(await scheduledRun(e, NOW)).toMatchObject({ account: 'acc1', result: { workers: 4 } });
     expect((await getSettings(e.DB)).housekeeping_at).toBeUndefined();

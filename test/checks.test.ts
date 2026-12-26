@@ -81,7 +81,39 @@ describe('cron', () => {
     expect(countRuns('*/15 * * * *', from, to)).toBe(96);
     expect(countRuns('30 8 * * *', from, to)).toBe(1);
     expect(countRuns('0 9 * * mon-fri', from, to)).toBe(1); // Monday 9 Nov only
-    expect(countRuns('0 9 * * 6,0', from, to)).toBe(0);
+    expect(countRuns('0 9 * * 7,1', from, to)).toBe(0); // Saturday and Sunday at 9: both outside the window
+  });
+  it('numbers weekdays as Cloudflare does: 1 is Sunday, 7 is Saturday', () => {
+    const sunday = [new Date('2026-11-08T00:00:00Z'), new Date('2026-11-09T00:00:00Z')] as const;
+    const monday = [new Date('2026-11-09T00:00:00Z'), new Date('2026-11-10T00:00:00Z')] as const;
+    const saturday = [new Date('2026-11-07T00:00:00Z'), new Date('2026-11-08T00:00:00Z')] as const;
+    expect([sunday, monday].map((d) => countRuns('0 17 * * 1', ...d))).toEqual([1, 0]);
+    expect([sunday, monday].map((d) => countRuns('0 17 * * sun', ...d))).toEqual([1, 0]);
+    expect([saturday, sunday, monday].map((d) => countRuns('10 7 * * 2-6', ...d))).toEqual([0, 0, 1]);
+    expect([saturday, sunday, monday].map((d) => countRuns('0 0 * * 7', ...d))).toEqual([1, 0, 0]);
+    // Not a Cloudflare weekday: refused, so that it is skipped rather than counted on a wrong day.
+    expect(() => countRuns('0 0 * * 0', ...sunday)).toThrow(/out of range/);
+  });
+  it('reads L, W and # in the day fields', () => {
+    /** The days of a month on which the expression runs. */
+    const days = (expr: string, month: string) => {
+      const start = Date.parse(`${month}-01T00:00:00Z`);
+      return Array.from({ length: 31 }, (_, i) => new Date(start + i * 86_400_000))
+        .filter((d) => d.toISOString().startsWith(month) && countRuns(expr, d, new Date(d.getTime() + 86_400_000)) > 0).map((d) => d.getUTCDate());
+    };
+    expect(days('0 0 L * *', '2026-10')).toEqual([31]);
+    expect(days('59 23 LW * *', '2026-10')).toEqual([30]); // the 31st is a Saturday
+    expect(days('59 23 LW * *', '2026-11')).toEqual([30]);
+    expect(days('0 18 * * 6L', '2026-11')).toEqual([27]); // the last Friday
+    expect(days('0 18 * * friL', '2026-11')).toEqual([27]);
+    expect(days('0 0 * * mon#2', '2026-11')).toEqual([9]);
+    expect(days('0 0 * * 2#5', '2026-11')).toEqual([30]);
+    expect(days('0 0 * * 2#5', '2026-10')).toEqual([]); // October has four Mondays
+    expect(days('0 0 15W * *', '2026-11')).toEqual([16]); // the 15th is a Sunday
+    expect(days('0 0 1W * *', '2026-08')).toEqual([3]); // the 1st is a Saturday, and July is another month
+    expect(days('0 0 31W * *', '2026-11')).toEqual([]);
+    expect(days('0 0 1,L * *', '2026-11')).toEqual([1, 30]);
+    for (const bad of ['0 0 32W * *', '0 0 0W * *', '0 0 * * 8L', '0 0 * * 2#6', '0 L * * *', '0 0 * L *']) expect(() => countRuns(bad, new Date(0), new Date(3_600_000)), bad).toThrow();
   });
   it('flags missed and failed runs', () => {
     const f = runChecks({ now, plan: 'paid', accountRequestsToday: 0, workers: [], crons: [{ name: 'sync', expected: 24, observed: 21, failures: 1 }] });

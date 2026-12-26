@@ -32,7 +32,8 @@
     else if (e.key === 'ArrowUp') active = Math.max(0, active - 1);
     else if (e.key === 'Enter' && results[active]) choose(results[active]);
     else if (e.key === 'Escape') onClose();
-    else return;
+    // The input is the only stop in here: Tab must not walk the page behind the dialog.
+    else if (e.key !== 'Tab') return;
     e.preventDefault();
     document.getElementById(`cmd-${active}`)?.scrollIntoView({ block: 'nearest' });
   }
@@ -40,7 +41,14 @@
     onClose();
     c.run();
   }
-  onMount(() => input?.focus());
+  onMount(() => {
+    // Back to where the keyboard was, unless a command moved on to something else.
+    const before = document.activeElement;
+    input?.focus();
+    return () => {
+      if (before instanceof HTMLElement && before.isConnected && (document.activeElement === document.body || document.activeElement === null)) before.focus();
+    };
+  });
 </script>
 
 <div class="backdrop" role="presentation" onclick={onClose}></div>

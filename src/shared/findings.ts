@@ -1,10 +1,11 @@
 // Groups findings by the check that raised them, for the grouped list and for muting a check.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { bucketOf } from './buckets';
 import type { Finding, Severity } from './types';
 
 /** Codes that end in a resource id or name; the check is the prefix. */
-const DYNAMIC = /^(unbound-(?:kv|d1|r2|queues)|bound-idle-(?:kv|d1|r2|queues)|ops-spike-(?:kv|d1|r2|queues|do)|idle-loop-(?:kv|d1|r2|queues|do)|new-resource-burst-(?:kv|d1|r2|queues|do)|storage-d1-db|orphan-route|orphan-domain|missing-service|missing-tail|deploy-failed|pages-dev-public|member-change|token-created|cert-failed|cert-pending|cert-expiring|dangling-pages|dangling-workers-dev|binding-removed|env-mismatch|d1-inefficient-query)-.+$/;
+const DYNAMIC = /^(unbound-(?:kv|d1|r2|queues)|bound-idle-(?:kv|d1|r2|queues)|ops-spike-(?:kv|d1|r2|queues|do)|idle-loop-(?:kv|d1|r2|queues|do)|new-resource-burst-(?:kv|d1|r2|queues|do)|storage-d1-db|orphan-route|orphan-domain|missing-service|missing-tail|deploy-failed|pages-dev-public|member-change|token-created|cert-failed|cert-pending|cert-expiring|dangling-pages|dangling-workers-dev|binding-removed|env-mismatch|d1-inefficient-query|d1-missing-index|queue-dead-letter|queue-messages-lost|queue-backlog)-.+$/;
 
 /** "module:code" with ids stripped, e.g. "zombies:unbound-queues". Stable across scans and Workers. */
 export function checkOf(f: Pick<Finding, 'module' | 'code'>): string {
@@ -30,6 +31,10 @@ export const CHECK_TITLES: Record<string, string> = {
   'budget:free-daily-queue-ops': 'Free Queue operations running out',
   'budget:free-daily-workflow-steps': 'Free Workflow steps running out',
   'budget:free-daily-ai-neurons': 'Workers AI daily allocation',
+  'budget:spend-limit-workers': 'Workers spending limit close or reached',
+  'budget:spend-limit-durable-objects': 'Durable Objects spending limit close or reached',
+  'budget:workers-count': 'Close to the number of Workers allowed',
+  'budget:d1-count': 'Close to the number of D1 databases allowed',
   'budget:storage-d1-db': 'D1 databases close to their size limit',
   'budget:storage-d1-account': 'D1 storage close to the account limit',
   'budget:storage-kv-account': 'KV storage close to the account limit',
@@ -51,6 +56,10 @@ export const CHECK_TITLES: Record<string, string> = {
   'usage:idle-loop-r2': 'R2 busy with no traffic',
   'usage:logs-free-allowance': 'Logs close to the free daily allowance',
   'usage:d1-inefficient-query': 'D1 queries reading far more rows than they return',
+  'usage:d1-missing-index': 'Indexes Cloudflare suggests for D1',
+  'usage:queue-dead-letter': 'Messages waiting in a dead-letter queue',
+  'usage:queue-messages-lost': 'Queue messages deleted after failing every retry',
+  'usage:queue-backlog': 'Queues that fill faster than they are emptied',
   'errors:subrequests-near-limit': 'Close to 50 subrequests per invocation',
   'pages:deploy-failed': 'Pages deploys that failed',
   'exposure:pages-dev-public': 'Pages projects also public on pages.dev',
@@ -90,6 +99,7 @@ export const CHECK_TITLES: Record<string, string> = {
   'deprecation:redundant-flags': 'Redundant compatibility flags',
   'exposure:previews-without-workers-dev': 'Public preview URLs while workers.dev is off',
   'exposure:preview-urls': 'Public preview URLs',
+  'exposure:domain-previews': 'Public previews on a custom domain',
   'exposure:workers-dev-duplicate': 'Also answers on workers.dev',
   'exposure:workers-dev-public': 'Public on workers.dev',
   'exposure:not-behind-access': 'Public URLs not behind Cloudflare Access',
@@ -166,12 +176,16 @@ const STORAGE_NOTE: Record<string, string> = {
   queues: 'Messages still in the queue are lost.',
 };
 
-/** The delete commands for one resource: a KV namespace by id, the rest by a shell-safe name. */
+/** The delete commands for one resource: a KV namespace or bucket by ID, the rest by a shell-safe name. */
 function storageCommands(kind: string, ref: string): string[] | null {
   if (kind === 'kv') return KV_ID.test(ref) ? [`npx wrangler kv namespace delete --namespace-id=${ref}`] : null;
   if (!SAFE.test(ref)) return null;
   if (kind === 'd1') return [`npx wrangler d1 export ${ref} --remote --output=${ref}-backup.sql`, `npx wrangler d1 delete ${ref}`];
-  if (kind === 'r2') return [`npx wrangler r2 bucket delete ${ref}`];
+  if (kind === 'r2') {
+    // Without its jurisdiction, the command would delete another bucket of the same name.
+    const { name, jurisdiction } = bucketOf(ref);
+    return SAFE.test(name) ? [`npx wrangler r2 bucket delete ${name}${jurisdiction ? ` --jurisdiction ${jurisdiction}` : ''}`] : null;
+  }
   if (kind === 'queues') return [`npx wrangler queues delete ${ref}`];
   return null;
 }
@@ -203,7 +217,7 @@ export function quoted(name: string, max = 100): string {
 }
 
 /** Evidence fields holding a name from Cloudflare, which the finding's sentence may repeat. */
-const NAME_EVIDENCE = ['project', 'pagesDev', 'alsoOn', 'workersDev', 'hosts', 'zone', 'record', 'target', 'binding', 'tailConsumer', 'route', 'worker', 'domain', 'database', 'production', 'other', 'kv', 'd1', 'r2', 'queues', 'do', 'resource'];
+const NAME_EVIDENCE = ['project', 'pagesDev', 'alsoOn', 'workersDev', 'hosts', 'zone', 'record', 'target', 'binding', 'tailConsumer', 'route', 'worker', 'domain', 'database', 'production', 'other', 'kv', 'd1', 'r2', 'queues', 'queue', 'do', 'resource'];
 
 /** `workersDev` is a host name in two checks and the plain word "off" in a third, where it is our own text. */
 const isName = (key: string, value: unknown): value is string => typeof value === 'string' && !(key === 'workersDev' && value === 'off');
@@ -239,7 +253,9 @@ export function cleanupFor(f: Pick<Finding, 'module' | 'code' | 'script' | 'evid
     if (f.evidence.stillUsed === 'yes') {
       return { commands: [], note: 'It still had operations in the last two days, so there is no delete command yet. Check what uses it first.' };
     }
-    const ref = kind === 'kv' ? f.code.slice(`${which}-kv-`.length) : typeof f.evidence[kind] === 'string' ? (f.evidence[kind] as string) : '';
+    const id = f.code.slice(`${which}-${kind}-`.length);
+    const byId = kind === 'kv' || (kind === 'r2' && bucketOf(id).jurisdiction !== null);
+    const ref = byId ? id : typeof f.evidence[kind] === 'string' ? (f.evidence[kind] as string) : '';
     const commands = storageCommands(kind, ref);
     if (!commands) return null;
     const unbind = which === 'bound-idle' ? 'First remove the binding from each Worker that has it, and redeploy, or those Workers fail when they next use it. ' : '';

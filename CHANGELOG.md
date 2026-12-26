@@ -2,6 +2,66 @@
 
 All notable changes to Ambersight. Each version here has a matching [GitHub release](https://github.com/jntegz/ambersight/releases), which is what the update notice in the dashboard reads.
 
+## 1.1.7 (2026-12-26)
+
+More accurate numbers and fewer false alarms, nine new checks for queues, spending limits and D1 indexes, and faster scans and pages. No migration and no new dependency.
+
+### Upgrading
+
+- **The estimated bill can change**, because it now follows how Cloudflare bills Durable Objects, Workers AI and logs. If you set a monthly budget, look at it once after the first scan.
+- **R2 buckets in the EU jurisdiction show up for the first time.** Ambersight did not list them before. What it says about their use starts from this version, so a bucket is called unused after 30 days at the earliest.
+- **The setup wizard is stricter about the token.** Every permission whose name does not end in *Read* now counts as one that can change something. A token made with the pre-filled link is not affected.
+- The new spending limit checks need *Billing Read*, which the pre-filled link includes.
+
+### New checks (104 in total)
+
+- **Cloudflare's own spending limits**: `budget:spend-limit-workers` and `budget:spend-limit-durable-objects` warn at 80% and again at 90%, before Cloudflare stops every Worker or Durable Object in the account. Workers Paid only.
+- **Queues**: messages waiting in a dead-letter queue (`usage:queue-dead-letter`), messages deleted after every retry failed (`usage:queue-messages-lost`), and a queue that fills faster than it is emptied (`usage:queue-backlog`).
+- **D1 indexes**: `usage:d1-missing-index` shows the `CREATE INDEX` statement Cloudflare suggests and how many rows it would help with.
+- **How many the plan allows**: `budget:workers-count` and `budget:d1-count`, before a deploy fails at the limit.
+- **Previews on your own domain**: `exposure:domain-previews`, when previews of a Worker answer on a custom domain that Cloudflare Access does not cover.
+- Three more redundant compatibility flags: `enable_request_signal`, `new_module_registry` and `temporal`.
+
+### Fixed: numbers you can rely on
+
+- **A failed or incomplete read no longer looks like "nothing there".** Ambersight keeps what it knew, does not close findings that depend on that read, and a later scan reads what is missing. An answer that reaches Cloudflare's limit of 10,000 rows is read in parts.
+- **Usage that Cloudflare estimated from a sample no longer replaces exact numbers.** Cloudflare sometimes answers from a sample and scales it up, which could turn an hour with 57 operations into thousands, or into none. Such an hour is stored only when nothing better is known, and is asked for again.
+- **An hour that had only just ended is read again**, because Cloudflare still adds late data to it. Totals could stay a little too low.
+- **The estimated bill** rounds Durable Object usage up to the next million, as Cloudflare does, counts the free Workers AI allocation per day, adds the storage of logs, and knows the R2 price of 2027.
+- Digests and reports over more days than the hourly history is kept have complete totals, and an earlier period that is only partly known is no longer compared with.
+
+### Fixed: fewer false alarms
+
+- **Missed cron runs.** Cloudflare's list of past runs changes between reads, and a run that was seen once could disappear again. It now stays counted. For a Worker that runs at least twice an hour, a single run that Cloudflare skipped is not reported.
+- **Weekdays in cron expressions** are read as Cloudflare numbers them, `1` for Sunday to `7` for Saturday, and `L`, `W` and `#` work.
+- **The CPU limit of a scheduled job** on Workers Paid is 15 minutes, not 30 seconds, when it runs at most once an hour and sets no limit of its own.
+- **A runaway loop stays reported while it runs.** After some hours it used to become its own usual level, and the finding closed.
+- **Unused storage.** Checking whether an R2 bucket exists, as every deploy does, or reading its settings or size no longer counts as using it. A bucket in a jurisdiction is told apart from another of the same name, also in the delete command.
+- **DNS records that point at Pages** are compared with a project's real address, which can differ from its name.
+- A Worker or resource that was hardly used this week is now covered by the burst checks, not only a new one.
+
+### Fixed: dashboard and alerts
+
+- **A failed refresh keeps what is on the page** and says how old it is, with a button to try again. A page shown from this browser's offline copy says so.
+- **A scan you start goes on when you close the tab.** It used to stop halfway and turn other scans away for ten minutes.
+- **Saving Settings from two tabs** no longer overwrites the newer change: the second one is told to reload.
+- **After an update, a page that could not start stayed blank.** It now says why, with a link to reload.
+- Outdated and vulnerable packages stay reported while the lockfile cannot be read, for example because `GITHUB_TOKEN` expired. All your repositories are offered in Settings, up to 1,000, not only the first 100.
+- A webhook that never answers no longer holds up a scan, and changes that did not fit in one admin notice are named in the next.
+- More accounts than Ambersight can watch are refused with a message instead of being left out.
+- Charts no longer draw a line across hours without data, and lists of names are sorted the same way everywhere.
+
+### Faster
+
+- **Scans** read up to five things at a time and make about 6 database calls instead of 11.
+- **The first page loads about half as much JavaScript.** Analytics, Packages, Settings, Setup and the Worker page load when you open them, and are still there offline.
+- A long list of findings is drawn 100 at a time.
+- If you are far from your database and cannot move it, you can run the Worker next to it: see [where the database runs](docs/configuration.md#where-the-database-runs).
+
+### Security
+
+- Security updates and improvements.
+
 ## 1.1.6 (2026-12-04)
 
 Ask an AI assistant about your Workers, much faster pages, and three places where Ambersight no longer matched Cloudflare: Access set on a whole Worker, what Durable Objects cost, and the AI summary's model. No migration and no new dependency.

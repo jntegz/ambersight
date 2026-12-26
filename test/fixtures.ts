@@ -84,7 +84,15 @@ export interface FakeOptions {
   doUsage?: { rows: { datetimeHour: string; duration: number; rowsRead?: number; rowsWritten?: number }[]; rejectRows?: boolean; maxDays?: number; /** Answer with this HTTP status instead. */ down?: number; /** The same, only for windows of more than 3 days. */ longDown?: number };
   /** Access applications. Default: the token may not read them. */
   accessApps?: unknown[];
+  /** Answers one request in place of the fixture (an outage, a page of a list). Undefined: the fixture answers. */
+  respond?: (path: string, body: string, params: URLSearchParams, headers: Headers) => Response | undefined;
 }
+
+/** What Cloudflare's API answers during an outage, and for something the account does not have. */
+export const down = () => new Response(JSON.stringify({ success: false, errors: [{ message: 'Internal server error' }] }), { status: 500 });
+export const refused = (message: string) => new Response(JSON.stringify({ success: false, data: null, errors: [{ message }] }), { status: 200 });
+/** One API answer, with `info` as its result_info. */
+export const answer = (result: unknown, info?: unknown) => new Response(JSON.stringify({ success: true, result, errors: [], ...(info ? { result_info: info } : {}) }));
 
 export function fakeFetch(opts: FakeOptions = {}) {
   const calls: string[] = [];
@@ -96,6 +104,8 @@ export function fakeFetch(opts: FakeOptions = {}) {
     calls.push(`${init?.method ?? 'GET'} ${url.hostname}${path}`);
     const authz = new Headers(init?.headers).get('Authorization');
     if (authz) auth.push(`${url.hostname} ${authz}`);
+    const instead = opts.respond?.(path, String(init?.body ?? ''), url.searchParams, new Headers(init?.headers));
+    if (instead) return instead;
     const contents = url.hostname === 'api.github.com' ? path.match(/^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/) : null;
     if (contents) {
       const v = opts.lockfiles?.[decodeURIComponent(`${contents[1]}/${contents[2]}/${contents[3]}`)] ?? 404;
@@ -227,7 +237,7 @@ function answerDataset(q: string, opts: FakeOptions): { dataset: string; rows: u
       dataset,
       rows: (opts.hourly ?? []).map((h) => ({
         dimensions: { scriptName: h.scriptName, datetimeHour: h.datetimeHour },
-        sum: { requests: h.requests, errors: h.errors, subrequests: h.subrequests ?? 0, cpuTimeUs: h.cpuTimeUs ?? 0 },
+        sum: { requests: h.requests, errors: h.errors, subrequests: h.subrequests ?? 0, ...(q.includes('cpuTimeUs') ? { cpuTimeUs: h.cpuTimeUs ?? 0 } : {}) },
         quantiles: { cpuTimeP99: 1500, ...(extras ? { cpuTimeP50: 700, wallTimeP50: 12_000, wallTimeP99: 95_000 } : {}) },
       })),
     };

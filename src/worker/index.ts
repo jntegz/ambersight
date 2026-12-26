@@ -10,19 +10,20 @@ import { databasePlace } from '../shared/dbRegion';
 import type { BuildSourcesView, RepoLayout, SetupStatus } from '../shared/types';
 import { MAX_PASSPHRASE, passphraseProblem } from '../shared/passphrase';
 import { adminEventStatements, buildAdminLog, configEvents, handleOf, type AdminEvent } from './adminLog';
-import { confirmationValid, CURSOR_REFUSED, cursorValid, personRequest, previewPersonData, removePersonData, type PersonRequest, type PersonStepKind } from './personData';
+import { confirmationValid, CURSOR_REFUSED, cursorValid, personRequest, previewPersonData, removePersonData, stepKey, type PersonRequest, type PersonStepKind } from './personData';
 import { deliverAdminNotices, noticeAudience } from './adminNotice';
 import { attributionStep, eraseNow } from './attribution';
 import {
   attemptFailed, attemptKey, attemptSucceeded, checkPassphrase, COOKIE, credentialGeneration, ensureCredSalt, hasPasskeys, isFresh, login, logout,
   onlyForSession, passkeysQuery, passphraseChangeStatements, readCookie, readSession, readSessionWith, reserveAttempt, turnstileOn, verifyTurnstile, type SessionInfo,
 } from './auth';
+import { MAX_LARGE_BODY, readBody } from './body';
 import { addPasskey, assertionOptions, confirmWithPasskey, listPasskeys, passkeySignIn, registrationOptions, removePasskey } from './passkeys';
 import { CLEAR_LINK_COOKIE, confirmLink, requestLink } from './signinLink';
 import { relyingPartyOf } from './webauthn';
 import { buildsRefused, CfClient } from './cf';
 import {
-  ACCOUNT_COLUMNS, claimCooldown, configFrom, getSettings, listAccounts, pinnedAccounts, recordUsage, setSettings, settingsFrom, upsertAccount,
+  ACCOUNT_COLUMNS, claimCooldown, configFrom, disableOtherAccounts, getSettings, listAccounts, pinnedAccounts, recordUsage, setSettings, settingsFrom, upsertAccount,
   type AccountRow, type Preloaded, type Settings,
 } from './db';
 import type { Env, ScanMessage } from './env';
@@ -155,6 +156,23 @@ app.get('/api/health', (c) => c.json({ ok: true, version: VERSION }));
 const rpOf = (c: Context<AppEnv>) => relyingPartyOf(c.req.url);
 const clientIp = (c: Context<AppEnv>) => c.req.header('CF-Connecting-IP') ?? 'unknown';
 
+/** The JSON a request sent, or null for no body or bad JSON. A body over the limit ends the request with 413. */
+async function jsonOf(c: Context<AppEnv>, max?: number): Promise<unknown> {
+  const text = await readBody(c.req.raw, max).catch(() => '');
+  if (text === null) throw new HTTPException(413, { message: 'The request is too large.' });
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** The JSON object a request sent. No body, bad JSON, null, a list or a bare value reads as an empty one, which each route refuses in its own words. */
+async function bodyOf<T extends object>(c: Context<AppEnv>, max?: number): Promise<Partial<T>> {
+  const body = await jsonOf(c, max);
+  return body && typeof body === 'object' && !Array.isArray(body) ? (body as Partial<T>) : {};
+}
+
 app.get('/api/session', async (c) => {
   const { session, results } = await readSessionWith(c.env, c.req.header('Cookie') ?? null, () => [passkeysQuery(c.env.DB)]);
   if (session) c.set('session', session);
@@ -169,7 +187,7 @@ app.get('/api/session', async (c) => {
 });
 
 app.post('/api/login', async (c) => {
-  const body = await c.req.json<{ passphrase?: unknown; turnstile?: unknown }>().catch(() => ({ passphrase: undefined, turnstile: undefined }));
+  const body = await bodyOf<{ passphrase?: unknown; turnstile?: unknown }>(c);
   if (typeof body.passphrase !== 'string' || body.passphrase.length > 512) return c.json({ error: 'Passphrase required.' }, 400);
   const ip = clientIp(c);
   if (!(await verifyTurnstile(c.env, body.turnstile, ip))) return c.json({ error: 'The browser check did not pass. Try again.' }, 400);
@@ -192,7 +210,7 @@ app.post('/api/login', async (c) => {
 // ---- Passkey sign-in. Asking for a challenge writes nothing; see passkeys.ts.
 app.post('/api/login/passkey/options', async (c) => c.json(await assertionOptions(c.env.DB, rpOf(c), 'signin')));
 app.post('/api/login/passkey', async (c) => {
-  const body = await c.req.json<{ response?: unknown }>().catch(() => ({}) as { response?: unknown });
+  const body = await bodyOf<{ response?: unknown }>(c);
   const result = await passkeySignIn(c.env, body.response, rpOf(c));
   if (!result.ok) return c.json({ error: result.error }, result.status);
   c.header('Set-Cookie', result.cookie);
@@ -201,7 +219,7 @@ app.post('/api/login/passkey', async (c) => {
 
 // ---- Sign-in by e-mailed link, to the operators only; see signinLink.ts.
 app.post('/api/login/link', async (c) => {
-  const body = await c.req.json<{ turnstile?: unknown }>().catch(() => ({}) as { turnstile?: unknown });
+  const body = await bodyOf<{ turnstile?: unknown }>(c);
   const ip = clientIp(c);
   if (!(await verifyTurnstile(c.env, body.turnstile, ip))) return c.json({ error: 'The browser check did not pass. Try again.' }, 400);
   const result = await requestLink(c.env, new URL(c.req.url).origin, ip);
@@ -210,7 +228,7 @@ app.post('/api/login/link', async (c) => {
   return c.json({ ok: true });
 });
 app.post('/api/login/link/confirm', async (c) => {
-  const body = await c.req.json<{ token?: unknown }>().catch(() => ({}) as { token?: unknown });
+  const body = await bodyOf<{ token?: unknown }>(c);
   const result = await confirmLink(c.env, body.token, c.req.header('Cookie') ?? null);
   // Whatever happened, the link is spent: the browser's marker for it goes too.
   c.header('Set-Cookie', CLEAR_LINK_COOKIE);
@@ -467,14 +485,14 @@ app.get('/api/packages', async (c) => {
  * GITHUB_TOKEN's rate limit, which the scheduled scans need.
  */
 const UPSTREAM_TTL_MS = 60_000;
-const upstreamAnswers = new Map<string, { until: number; value: Promise<unknown> }>();
-function upstreamCached<T>(key: string, build: () => Promise<T>, now = Date.now()): Promise<T> {
+const upstreamAnswers = new Map<string, { until: number; value: unknown }>();
+/** Only finished answers are kept: a promise belongs to the request that started it, and one that waits for another request's can hang. */
+async function upstreamCached<T>(key: string, build: () => Promise<T>, now = Date.now()): Promise<T> {
   const hit = upstreamAnswers.get(key);
-  if (hit && hit.until > now) return hit.value as Promise<T>;
+  if (hit && hit.until > now) return hit.value as T;
   if (upstreamAnswers.size > 50) for (const [k, v] of upstreamAnswers) if (v.until <= now) upstreamAnswers.delete(k);
-  const value = build();
+  const value = await build();
   upstreamAnswers.set(key, { until: now + UPSTREAM_TTL_MS, value });
-  value.catch(() => upstreamAnswers.delete(key));
   return value;
 }
 /** For tests: forget the cached upstream answers. */
@@ -619,13 +637,17 @@ const SCAN_COOLDOWN_MS = 60_000;
 const NOTIFY_TEST_COOLDOWN_MS = 60_000;
 
 app.post('/api/scan', async (c) => {
-  const body = await c.req.json<{ account?: unknown }>().catch(() => ({}) as { account?: unknown });
+  const body = await bodyOf<{ account?: unknown }>(c);
   const account = await accountOf(c, typeof body.account === 'string' ? body.account : undefined);
   const now = new Date();
   if (!(await claimCooldown(c.env.DB, `cooldown:scan:${account}`, now, SCAN_COOLDOWN_MS))) {
     return c.json({ skipped: true, workers: 0, findings: 0, subrequests: 0, warnings: [] });
   }
-  const r = await scanAccount(c.env, account, now, true);
+  // Goes on when the browser leaves (the tab was closed or reloaded). Cloudflare would otherwise stop
+  // the scan halfway, and the lease it leaves behind turns every other scan away for ten minutes.
+  const run = scanAccount(c.env, account, now, true);
+  c.executionCtx.waitUntil(run.catch(() => {}));
+  const r = await run;
   return 'error' in r ? c.json({ error: `The scan failed: ${r.error}` }, 502) : c.json(r);
 });
 
@@ -640,12 +662,17 @@ app.get('/api/report', async (c) => {
   // The report is static HTML with inline styles: no scripts at all.
   return c.html(html, 200, { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" });
 });
+/** How many accounts one install watches. More are refused, never dropped without a word. */
+const MAX_WATCHED = 50;
+const TOO_MANY_ACCOUNTS = `Ambersight watches at most ${MAX_WATCHED} accounts. Choose fewer.`;
+
 /** Choose which accounts to watch (Settings › Accounts). Only accounts the token can see. */
 app.put('/api/accounts', async (c) => {
   if (pinnedAccounts(c.env.CF_ACCOUNT_ID)) return c.json({ error: 'CF_ACCOUNT_ID pins the accounts. Change it in wrangler.jsonc.' }, 400);
-  const body = await c.req.json<{ ids?: unknown }>().catch(() => ({}) as { ids?: unknown });
-  const ids = Array.isArray(body.ids) ? [...new Set(body.ids.filter((x): x is string => typeof x === 'string'))].slice(0, 50) : [];
+  const body = await bodyOf<{ ids?: unknown }>(c);
+  const ids = Array.isArray(body.ids) ? [...new Set(body.ids.filter((x): x is string => typeof x === 'string'))] : [];
   if (!ids.length) return c.json({ error: 'Watch at least one account.' }, 400);
+  if (ids.length > MAX_WATCHED) return c.json({ error: TOO_MANY_ACCOUNTS }, 400);
   const visible = await CfClient.accounts(c.env.CF_API_TOKEN);
   const byId = new Map(visible.map((a) => [a.id, a]));
   const unknown = ids.filter((id) => !byId.has(id));
@@ -654,7 +681,7 @@ app.put('/api/accounts', async (c) => {
   const events = accountEvents(known, ids, (id) => byId.get(id)?.name);
   await c.env.DB.batch([
     ...ids.map((id) => upsertAccount(c.env.DB, { id, name: byId.get(id)!.name, enabled: true })),
-    ...known.filter((a) => !ids.includes(a.id)).map((a) => upsertAccount(c.env.DB, { id: a.id, enabled: false })),
+    disableOtherAccounts(c.env.DB, ids),
     bumpRevision(c.env.DB),
     ...(await adminLog(c, events)),
   ]);
@@ -727,7 +754,7 @@ app.post('/api/findings/:id/acknowledge', async (c) => {
 });
 
 app.post('/api/findings/:id/snooze', async (c) => {
-  const { days } = await c.req.json<{ days?: number }>().catch(() => ({ days: 7 }));
+  const { days } = await bodyOf<{ days?: number }>(c);
   const until = snoozeUntil(days);
   const ids = [c.req.param('id')];
   await logAfter(c, await quietedEvents(c.env.DB, ids, 'snoozed', await statusChange(c.env.DB, ids, 'snoozed', until)));
@@ -742,12 +769,12 @@ app.post('/api/findings/:id/restore', async (c) => {
 
 /** Acknowledge, snooze or restore many findings at once (a whole group). */
 app.post('/api/findings/bulk', async (c) => {
-  const body = await c.req.json<{ ids?: unknown; action?: string; days?: number }>().catch(() => null);
-  const ids = Array.isArray(body?.ids) ? body.ids.filter((x): x is string => typeof x === 'string').slice(0, 500) : [];
+  const body = await bodyOf<{ ids?: unknown; action?: string; days?: number }>(c, MAX_LARGE_BODY);
+  const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === 'string').slice(0, 500) : [];
   const actions: Record<string, 'acknowledged' | 'snoozed' | 'open'> = { acknowledge: 'acknowledged', snooze: 'snoozed', restore: 'open' };
-  const to = Object.hasOwn(actions, body?.action ?? '') ? actions[body!.action!] : undefined;
+  const to = Object.hasOwn(actions, body.action ?? '') ? actions[body.action!] : undefined;
   if (!ids.length || !to) return c.json({ error: 'Send ids and an action.' }, 400);
-  const changed = await statusChange(c.env.DB, ids, to, to === 'snoozed' ? snoozeUntil(body!.days) : null);
+  const changed = await statusChange(c.env.DB, ids, to, to === 'snoozed' ? snoozeUntil(body.days) : null);
   await logAfter(c, await quietedEvents(c.env.DB, ids, to, changed));
   return c.json({ ok: true, changed });
 });
@@ -799,11 +826,12 @@ app.get('/api/setup', async (c) => {
 });
 
 app.post('/api/setup/complete', async (c) => {
-  const body = await c.req.json<{ timeZone?: unknown; confirmReadOnly?: unknown; accountId?: unknown; accountIds?: unknown; replacePassphrase?: unknown }>().catch(() => ({}) as Record<string, unknown>);
+  const body = await bodyOf<{ timeZone?: unknown; confirmReadOnly?: unknown; accountId?: unknown; accountIds?: unknown; replacePassphrase?: unknown }>(c);
   // accountIds: every account to watch. accountId: older single-account wizards.
   const list = Array.isArray(body.accountIds)
-    ? body.accountIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 50)
+    ? [...new Set(body.accountIds.filter((x): x is string => typeof x === 'string' && x.length > 0))]
     : typeof body.accountId === 'string' && body.accountId ? [body.accountId] : [];
+  if (list.length > MAX_WATCHED) return c.json({ error: TOO_MANY_ACCOUNTS }, 400);
   const chosen = list[0];
   const status = await setupStatus(c.env, { accountId: chosen });
   const visible = new Set(status.accounts.map((a) => a.id));
@@ -832,7 +860,8 @@ app.post('/api/setup/complete', async (c) => {
     if (refused) return refused;
   }
   const config = settings.config ? configFrom(settings) : defaultConfig();
-  if (typeof body.timeZone === 'string' && isValidTimeZone(body.timeZone)) config.timeZone = body.timeZone;
+  const timeZone = typeof body.timeZone === 'string' && isValidTimeZone(body.timeZone) ? body.timeZone : null;
+  if (timeZone) config.timeZone = timeZone;
   if (status.detectedPlan === 'paid' && config.scanIntervalMinutes === 60 && !settings.config) config.scanIntervalMinutes = 15;
   const pinned = pinnedAccounts(c.env.CF_ACCOUNT_ID);
   const watch = pinned ?? (list.length ? list : status.accountId ? [status.accountId] : []);
@@ -848,14 +877,22 @@ app.post('/api/setup/complete', async (c) => {
     ...(firstSetup ? [] : accountEvents(known, watch, (id) => names.get(id))),
     ...(replacement ? [{ action: 'passphrase.changed', target: '', notice: true } satisfies AdminEvent] : []),
   ];
-  await c.env.DB.batch([
-    setSettings(c.env.DB, { setup_done: '1', config: JSON.stringify(config) }),
+  const raced = await c.env.DB.batch([
+    setSettings(c.env.DB, { setup_done: '1' }),
+    // A Settings save may have landed since the config was read: then only the time zone chosen here is set.
+    c.env.DB.prepare(
+      `INSERT INTO settings (key, value) VALUES ('config', ?1)
+       ON CONFLICT(key) DO UPDATE SET value = CASE WHEN settings.value IS ?2 THEN excluded.value
+         ELSE json_set(settings.value, '$.timeZone', COALESCE(?3, json_extract(settings.value, '$.timeZone'))) END
+       WHERE settings.value IS NOT excluded.value`,
+    ).bind(JSON.stringify(config), settings.config ?? null, timeZone),
     ...watch.map((id, i) => upsertAccount(c.env.DB, { id, name: names.get(id) ?? null, enabled: true, detectedPlan: plans[i] })),
-    ...known.filter((a) => !watch.includes(a.id)).map((a) => upsertAccount(c.env.DB, { id: a.id, enabled: false })),
+    disableOtherAccounts(c.env.DB, watch),
     bumpRevision(c.env.DB),
     ...(replacement ? await passphraseChangeStatements(c.env, replacement.next, settings) : []),
     ...(await adminLog(c, events)),
-  ]);
+  ]).then(() => false, lostToPasskey(c.env.DB, Boolean(replacement)));
+  if (raced) return c.json({ error: PASSPHRASE_RECOVERY_ONLY }, 409);
   await sendNotices(c, events);
   // First scan of the first account runs in the background; the scheduler picks up the others.
   // Completing setup again starts nothing: the schedule already covers every watched account.
@@ -870,12 +907,21 @@ app.post('/api/setup/complete', async (c) => {
 
 app.get('/api/config', async (c) => c.json(configFrom(await settingsOf(c))));
 
+/** A save that started from settings changed since: writing it would put the old values back. */
+const CONFIG_CHANGED = { error: 'The settings were changed in another tab or browser. Reload the page, then make your change again.', code: 'config_changed' };
+
 app.put('/api/config', async (c) => {
-  const body = await c.req.json().catch(() => null);
+  // Checked for shape by parseConfig, which refuses what is not an object.
+  const body = (await jsonOf(c, MAX_LARGE_BODY)) as { base?: unknown };
   try {
     const config = parseConfig(body);
     const settings = await getSettings(c.env.DB);
     const before = configFrom(settings);
+    // A page sends the settings it started from as `base`. Recording who made changes has its own
+    // rules, in attributionStep, so it does not count here.
+    const checked = body.base !== undefined;
+    const comparable = (v: unknown) => JSON.stringify({ ...parseConfig(v), recordAttribution: true });
+    if (checked && comparable(body.base) !== comparable(before)) return c.json(CONFIG_CHANGED, 409);
     // Naming every operator as a client or group recipient would leave nobody to get critical
     // alerts, security notices and sign-in links, with only one notice about the save itself.
     // Naming some of them is allowed, but those operators hear about it: it takes them off alerts.
@@ -894,7 +940,15 @@ app.put('/api/config', async (c) => {
       ...configEvents(before, config),
       ...(demoted ? [{ action: 'config.reduced', target: `${demoted} operator ${demoted === 1 ? 'address' : 'addresses'} made a client or group recipient, so no longer getting alerts, security notices or sign-in links`, notice: true }] : []),
     ];
-    await c.env.DB.batch([setSettings(c.env.DB, { config: JSON.stringify(config) }), ...attribution.statements, ...remappedStatements(c.env.DB, before, config), bumpRevision(c.env.DB), ...(await adminLog(c, events, [before, config]))]);
+    // Fails the whole batch if another save landed since the settings were read (value is NOT NULL).
+    const unchanged = c.env.DB.prepare(`INSERT INTO settings (key, value) SELECT 'config', NULL WHERE (SELECT value FROM settings WHERE key = 'config') IS NOT ?1`).bind(settings.config ?? null);
+    const statements = [setSettings(c.env.DB, { config: JSON.stringify(config) }), ...attribution.statements, ...remappedStatements(c.env.DB, before, config), bumpRevision(c.env.DB), ...(await adminLog(c, events, [before, config]))];
+    try {
+      await c.env.DB.batch([...(checked ? [unchanged] : []), ...statements]);
+    } catch (e) {
+      if (checked && (await getSettings(c.env.DB)).config !== settings.config) return c.json(CONFIG_CHANGED, 409);
+      throw e;
+    }
     await sendNotices(c, events);
     // Erased after the save, so a scan starting now already leaves the names out.
     if (attribution.erase) return c.json({ ...config, attributionErasure: (await eraseNow(c.env.DB)) ? 'done' : 'running' });
@@ -906,7 +960,7 @@ app.put('/api/config', async (c) => {
 });
 
 app.post('/api/notify/test', async (c) => {
-  const { channel } = await c.req.json<{ channel?: string }>().catch(() => ({ channel: '' }));
+  const { channel } = await bodyOf<{ channel?: string }>(c);
   if (channel !== 'email' && channel !== 'webhook') return c.json({ error: 'channel must be email or webhook.' }, 400);
   if (!(await claimCooldown(c.env.DB, `cooldown:notify:${channel}`, new Date(), NOTIFY_TEST_COOLDOWN_MS))) {
     return c.json({ error: 'A test message was just sent. Try again in a minute.' }, 429);
@@ -925,6 +979,12 @@ app.post('/api/notify/test', async (c) => {
 const PASSKEY_REQUIRED = 'passkey_required';
 const PASSPHRASE_REQUIRED = 'passphrase_required';
 const PASSPHRASE_RECOVERY_ONLY = 'With passkeys, the passphrase is only for recovery and cannot be changed here. To change it, replace the ADMIN_PASSPHRASE secret in Cloudflare; the next sign-in with it is a recovery.';
+
+/** For a failed passphrase change: true when a passkey added meanwhile refused it, so nothing was stored. */
+const lostToPasskey = (db: D1Database, changing = true) => async (e: unknown): Promise<true> => {
+  if (changing && (await hasPasskeys(db))) return true;
+  throw e;
+};
 
 /** What a request may show to confirm a sensitive step. */
 type Proof = { passphrase?: unknown; passkey?: unknown };
@@ -977,7 +1037,7 @@ app.get('/api/admin-events', async (c) => c.json(await buildAdminLog(c.env.DB)))
 
 app.get('/api/tokens', async (c) => c.json(await listTokens(c.env)));
 app.post('/api/tokens', async (c) => {
-  const body = await c.req.json<{ name?: unknown; days?: unknown; passkey?: unknown; passphrase?: unknown; accounts?: unknown; people?: unknown }>().catch(() => ({}) as Record<string, unknown>);
+  const body = await bodyOf<{ name?: unknown; days?: unknown; passkey?: unknown; passphrase?: unknown; accounts?: unknown; people?: unknown }>(c);
   const refused = await confirmIdentity(c, body, { ask: 'Enter your passphrase to create a token.' });
   if (refused) return refused;
   const generation = await credentialGeneration(c.env, await ensureCredSalt(c.env.DB, await getSettings(c.env.DB)));
@@ -1001,7 +1061,7 @@ app.delete('/api/tokens/:id', async (c) => {
 });
 
 app.post('/api/passphrase', async (c) => {
-  const body = await c.req.json<{ current?: unknown; next?: unknown }>().catch(() => ({}) as Record<string, unknown>);
+  const body = await bodyOf<{ current?: unknown; next?: unknown }>(c);
   if (typeof body.current !== 'string' || typeof body.next !== 'string') return c.json({ error: 'Current and new passphrase required.' }, 400);
   // A passphrase stored here would change the credential generation, and so open passphrase sign-in again.
   if (await hasPasskeys(c.env.DB)) return c.json({ error: PASSPHRASE_RECOVERY_ONLY }, 409);
@@ -1011,10 +1071,11 @@ app.post('/api/passphrase', async (c) => {
   const refused = await reauthenticate(c, body.current);
   if (refused) return refused;
   const events: AdminEvent[] = [{ action: 'passphrase.changed', target: '', notice: true }];
-  await c.env.DB.batch([
+  const raced = await c.env.DB.batch([
     ...(await passphraseChangeStatements(c.env, body.next, await getSettings(c.env.DB))),
     ...(await adminLog(c, events)),
-  ]);
+  ]).then(() => false, lostToPasskey(c.env.DB));
+  if (raced) return c.json({ error: PASSPHRASE_RECOVERY_ONLY }, 409);
   await sendNotices(c, events);
   return c.json({ ok: true });
 });
@@ -1025,9 +1086,11 @@ type PersonBody = { identifier?: unknown; cursor?: unknown; passphrase?: unknown
 
 /** The shared part of both steps. A failure is logged without its message, which could quote the input. */
 async function personDataRoute(c: Context<AppEnv>, kind: PersonStepKind, run: (req: PersonRequest, session: string, body: PersonBody) => Promise<Response>) {
-  const session = readCookie(c.req.header('Cookie') ?? null, COOKIE);
-  if (c.get('viaToken') || !session) return c.json({ error: 'This needs a signed-in dashboard session.' }, 403);
-  const body = await c.req.json<PersonBody>().catch(() => ({}) as PersonBody);
+  const signedIn = c.get('session');
+  if (c.get('viaToken') || !signedIn) return c.json({ error: 'This needs a signed-in dashboard session.' }, 403);
+  // Not the cookie alone: its holder could then sign a cursor and skip confirmIdentity.
+  const session = stepKey(signedIn.generation, signedIn.id);
+  const body = await bodyOf<PersonBody>(c);
   const req = personRequest(body);
   if ('error' in req) return c.json({ error: req.error }, 400);
   try {
@@ -1074,7 +1137,7 @@ app.get('/api/passkeys', async (c) => {
 app.post('/api/passkeys/options', async (c) => {
   const session = c.get('session');
   if (!session) return c.json({ error: 'This needs a signed-in dashboard session.' }, 403);
-  const { purpose } = await c.req.json<{ purpose?: unknown }>().catch(() => ({ purpose: undefined }));
+  const { purpose } = await bodyOf<{ purpose?: unknown }>(c);
   if (purpose === 'register') return c.json(await registrationOptions(c.env.DB, rpOf(c), session));
   if (purpose !== 'confirm') return c.json({ error: 'purpose must be register or confirm.' }, 400);
   if (!(await hasPasskeys(c.env.DB))) return c.json({ error: 'There is no passkey yet.' }, 409);
@@ -1082,7 +1145,7 @@ app.post('/api/passkeys/options', async (c) => {
 });
 
 app.post('/api/passkeys', async (c) => {
-  const body = await c.req.json<Proof & { response?: unknown; name?: unknown }>().catch(() => ({}) as Proof & { response?: unknown; name?: unknown });
+  const body = await bodyOf<Proof & { response?: unknown; name?: unknown }>(c);
   // The first passkey: a session that signed in with the passphrase minutes ago may add it straight
   // away; a link session needs the passphrase. Later ones need a passkey answer, except from a
   // fresh recovery sign-in, which is there to replace them.
@@ -1095,7 +1158,7 @@ app.post('/api/passkeys', async (c) => {
 });
 
 app.post('/api/passkeys/:id/remove', async (c) => {
-  const body = await c.req.json<Proof>().catch(() => ({}) as Proof);
+  const body = await bodyOf<Proof>(c);
   const refused = await confirmIdentity(c, body, { fresh: 'recovery' });
   if (refused) return refused;
   const result = await removePasskey(c.env, c.req.param('id'), c.get('session')!, (e) => adminLog(c, e));
@@ -1106,7 +1169,7 @@ app.post('/api/passkeys/:id/remove', async (c) => {
 
 /** Ends every session but this one. With passkeys there is no passphrase change to do that. */
 app.post('/api/sessions/end-others', async (c) => {
-  const body = await c.req.json<Proof>().catch(() => ({}) as Proof);
+  const body = await bodyOf<Proof>(c);
   const refused = await confirmIdentity(c, body, { fresh: 'recovery' });
   if (refused) return refused;
   const session = c.get('session')!;
@@ -1125,6 +1188,7 @@ app.onError((err, c) => {
   if (err instanceof HTTPException && err.cause === NO_PERMITTED_ACCOUNT) return c.json({ error: err.message, code: NO_PERMITTED_ACCOUNT }, 403);
   if (err instanceof HTTPException && err.status === 403) return c.json({ error: REFUSED_ORIGIN }, 403);
   if (err instanceof HTTPException && err.status === 400) return c.json({ error: err.message }, 400);
+  if (err instanceof HTTPException && err.status === 413) return c.json({ error: err.message }, 413);
   if (err instanceof HTTPException && err.status === 404) return c.json({ error: err.message, code: err.cause }, 404);
   console.error(err);
   return c.json({ error: 'Something went wrong. Check the Worker logs.' }, 500);

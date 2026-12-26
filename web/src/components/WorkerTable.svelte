@@ -3,7 +3,7 @@
 <script lang="ts">
   import { findingSentence } from '../../../src/shared/findings';
   import type { WorkerSummary } from '../../../src/shared/types';
-  import { num, pct, timeAgo, workerId } from '../lib/api';
+  import { num, pct, timeAgo, workerHref, workerId } from '../lib/api';
   import Sparkline from './Sparkline.svelte';
 
   let { workers }: { workers: WorkerSummary[] } = $props();
@@ -28,7 +28,7 @@
           <th scope="row">
             <span class="name">
               <span class="dot" aria-hidden="true"></span>
-              <span class="mono">{w.name}</span>
+              <a class="mono" href={workerHref(w.name)}>{w.name}</a>
             </span>
             {#if w.topFinding}<span class="finding muted">{findingSentence(w.topFinding)}</span>{/if}
           </th>
@@ -57,7 +57,8 @@
   .r { text-align: right; font-variant-numeric: tabular-nums; }
   .trend { width: 140px; }
   .name { display: flex; align-items: center; gap: 10px; font-weight: 600; }
-  .name .mono { font-size: 13px; }
+  .name .mono { font-size: 13px; color: inherit; text-decoration: none; }
+  .name .mono:hover { text-decoration: underline; }
   .finding { display: block; margin-left: 18px; font-size: 12px; line-height: 16px; overflow: hidden; text-overflow: ellipsis; }
   .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--healthy); }
   .critical .dot { background: var(--critical); }

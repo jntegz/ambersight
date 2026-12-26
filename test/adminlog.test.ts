@@ -424,3 +424,30 @@ describe('the notice', () => {
     expect(noticeAudience(env, [c], JSON.stringify(['gone@example.com']))).toEqual([ME]);
   });
 });
+
+describe('an admin notice longer than one chat message', () => {
+  it('keeps the changes the message had no room for, and names them in the next notices', async () => {
+    const { env } = setup({ EMAIL: undefined, WEBHOOK_URL: 'https://discord.com/api/webhooks/1/x' });
+    const posts: string[] = [];
+    vi.stubGlobal('fetch', async (_u: string, init?: RequestInit) => {
+      posts.push((JSON.parse(String(init?.body)) as { content: string }).content);
+      return new Response('ok');
+    });
+    await upsertAccount(env.DB, { id: 'acc1' }, NOW).run();
+    const names = Array.from({ length: 8 }, (_, i) => `change-${i}`);
+    await env.DB.batch(adminEventStatements(env.DB, names.map((x) => ({ action: 'config.reduced', target: `${x} ${'x'.repeat(280)}`, notice: true })), 'session a', NOW));
+
+    await deliverAdminNotices(env, NOW);
+    const shown = names.filter((x) => posts[0].includes(x));
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThan(names.length);
+    // Only what the message showed counts as sent; the rest still waits.
+    expect((await events(env)).filter((e) => e.notice === 'sent')).toHaveLength(shown.length);
+    expect((await getSettings(env.DB)).admin_notice_pending).toBe('1');
+
+    for (let i = 1; i <= 7; i++) await deliverAdminNotices(env, new Date(NOW.getTime() + i * NOTICE_COOLDOWN_MS));
+    expect(names.filter((x) => !posts.some((p) => p.includes(x)))).toEqual([]);
+    expect((await events(env)).every((e) => e.notice === 'sent')).toBe(true);
+    expect((await getSettings(env.DB)).admin_notice_pending).not.toBe('1');
+  });
+});

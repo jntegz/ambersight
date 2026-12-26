@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { defaultConfig, type Config } from '../src/shared/config';
 import { passphraseProblem } from '../src/shared/passphrase';
 import { attemptKey, COOKIE, DEVICE_COOKIE, hashPassphrase, hasSession, login, sweepSignInState } from '../src/worker/auth';
 import { setSettings, upsertAccount } from '../src/worker/db';
@@ -592,6 +593,25 @@ describe('manual work limits', () => {
     expect(((await (await send(e, session, '/api/scan', { account: 'acc2' })).json()) as { skipped?: boolean }).skipped).toBeUndefined();
   });
 
+  it('finishes a scan whose browser has left, and lets go of the account', async () => {
+    const { e, session, f } = await ready();
+    let arrived = () => {};
+    let goOn = () => {};
+    const midway = new Promise<void>((r) => (arrived = r));
+    const held = new Promise<void>((r) => (goOn = r));
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => { arrived(); await held; return f.fn(input, init); }) as typeof fetch);
+    const answer = Promise.resolve(send(e, session, '/api/scan', { account: 'acc1' }));
+    await midway;
+    // What Cloudflare keeps running once nobody waits for the answer: only this.
+    const kept = pending.splice(0);
+    goOn();
+    await Promise.all(kept);
+    const state = async (key: string) => e.DB.prepare('SELECT value FROM account_state WHERE account = ?1 AND key = ?2').bind('acc1', key).first('value');
+    expect(await state('last_scan_at')).not.toBeNull();
+    expect(await state('scan_lease_until')).toBeNull();
+    await answer;
+  });
+
   it('starts one scan for the first setup and none for a repeat', async () => {
     const { e, session, f } = await ready();
     const complete = () => send(e, session, '/api/setup/complete', { timeZone: 'UTC', accountIds: ['acc1'] });
@@ -602,6 +622,30 @@ describe('manual work limits', () => {
     expect((await complete()).status).toBe(200);
     await Promise.allSettled(pending.splice(0));
     expect(inventoryReads(f.calls, 'acc1')).toBe(reads);
+  });
+
+  it('keeps a Settings save that lands while setup is completed again', async () => {
+    const { e, session, f } = await ready();
+    const complete = (timeZone: string) => send(e, session, '/api/setup/complete', { timeZone, accountIds: ['acc1', 'acc2'] });
+    expect((await complete('UTC')).status).toBe(200);
+    await Promise.allSettled(pending.splice(0));
+
+    // The plan of the second account is read after the stored config was: save Settings at that moment.
+    let saved = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!saved && url.includes('/accounts/acc2/subscriptions')) {
+        saved = true;
+        await setSettings(e.DB, { config: JSON.stringify({ ...defaultConfig(), scanIntervalMinutes: 30 }) }).run();
+      }
+      return f.fn(input, init);
+    });
+    expect((await complete('Europe/Prague')).status).toBe(200);
+    expect(saved).toBe(true);
+
+    const stored = JSON.parse((await e.DB.prepare(`SELECT value FROM settings WHERE key = 'config'`).first<string>('value'))!) as Config;
+    expect(stored.scanIntervalMinutes).toBe(30);
+    expect(stored.timeZone).toBe('Europe/Prague');
   });
 
   it('limits test messages per channel', async () => {

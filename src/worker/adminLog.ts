@@ -23,6 +23,11 @@ export interface AdminEvent {
   target: string;
   /** Also tell the operators (see adminNotice.ts). */
   notice?: boolean;
+  /**
+   * An SQL condition, written in code and never built from input. The event is recorded only if it
+   * holds at that point of the batch: for what is known only once the change itself has been made.
+   */
+  when?: string;
 }
 
 /** The handle shown for a session. `id` is the cookie value. */
@@ -55,13 +60,14 @@ export function adminEventStatements(db: D1Database, events: AdminEvent[], actor
     ...events.flatMap((e) => {
       const target = clip(e.target);
       const notice = e.notice ? 'pending' : null;
+      const when = e.when ? ` AND (${e.when})` : '';
       return [
         db.prepare(
-          `UPDATE admin_events SET count = count + 1, at = ?1, notice = COALESCE(?6, notice) WHERE ${newest} AND at >= ?5`,
+          `UPDATE admin_events SET count = count + 1, at = ?1, notice = COALESCE(?6, notice) WHERE ${newest} AND at >= ?5${when}`,
         ).bind(at, e.action, target, actor, since, notice),
         db.prepare(
           `INSERT INTO admin_events (at, action, target, actor, notice)
-           SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM admin_events WHERE ${newest} AND at = ?1)`,
+           SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM admin_events WHERE ${newest} AND at = ?1)${when}`,
         ).bind(at, e.action, target, actor, notice),
       ];
     }),

@@ -21,6 +21,7 @@
   import { clearOfflineCopies } from '../lib/offline';
   import { mappingFrom, mappingProblem, mappingUnconfirmed, suggestFor, type MappingProblem } from '../lib/repoMatch';
   import { setParam } from '../lib/route';
+  import { compareNames, sortNames } from '../lib/sortNames';
   import { fromDisplay, inputStep, rangeText, THRESHOLD_GROUPS, toDisplay, type ThresholdKey } from '../lib/thresholds';
 
   let { params = null, workers, groups, account = null, accountCount = 1, features = null, onSaved, onAccountsChanged, onSignedOut, onUnauthorized }: {
@@ -41,12 +42,16 @@
   const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
 
   let saved = $state<Config | null>(null);
+  /** What the server last gave, untouched: a save that starts from anything older is refused. */
+  let base: Config | undefined;
   let draft = $state<Config | null>(null);
   let status = $state<SetupStatus | null>(null);
   /** Cloudflare has not answered yet: what the token can see and the detected plan are not known. */
   let checking = $state(true);
   let githubRepos = $state<string[]>([]);
   let githubOwner = $state<string | null>(null);
+  /** The row whose picker holds every repository. One at a time: rows times repositories would be tens of thousands of options. */
+  let pickerFor = $state<string | null>(null);
   let githubReposError = $state('');
   let githubReposLoaded = $state(false);
   let loadError = $state('');
@@ -71,7 +76,7 @@
     if (features?.github && !githubReposLoaded) {
       githubReposLoaded = true;
       api.githubRepos().then((r) => {
-        githubRepos = r.repos;
+        githubRepos = sortNames(r.repos);
         githubOwner = r.owner;
         githubReposError = r.error ?? '';
       }, () => {});
@@ -85,6 +90,7 @@
     const check = api.setup().catch(() => null);
     try {
       const [c, s] = await Promise.all([api.config(), last ?? api.setupLocal().catch(() => null)]);
+      base = clone(c);
       saved = c;
       draft = clone(c);
       if (s) showStatus(s);
@@ -111,10 +117,10 @@
     }
   }
 
-  function flash(text: string) {
+  function flash(text: string, ms = 3200) {
     toast = text;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (toast = ''), 3200);
+    toastTimer = setTimeout(() => (toast = ''), ms);
   }
 
   const VALID_GH_REPO = /^[A-Za-z0-9-]{1,39}\/[\w.-]{1,100}$/;
@@ -150,17 +156,18 @@
     }
     saving = true;
     try {
-      const { attributionErasure, ...stored } = await api.saveConfig(valid, erasesNames ? 'erase' : resumesNames ? 'resume' : 'keep');
+      const { attributionErasure, ...stored } = await api.saveConfig(valid, erasesNames ? 'erase' : resumesNames ? 'resume' : 'keep', base);
       // The offline copies of views on this device still hold the names that were just erased.
-      if (erasesNames) await clearOfflineCopies();
+      const copiesLeft = erasesNames && !(await clearOfflineCopies()) ? " This browser's offline copies could not be removed: clear this site's data in the browser's settings." : '';
+      base = clone(stored);
       saved = stored;
       draft = clone(stored);
       version++;
       onSaved(stored);
-      flash(attributionErasure === 'done' ? 'Settings saved. The stored names are erased.'
-        : attributionErasure ? 'Settings saved. The remaining names are being erased in the background.'
+      flash(attributionErasure === 'done' ? `Settings saved. The stored names are erased.${copiesLeft}`
+        : attributionErasure ? `Settings saved. The remaining names are being erased in the background.${copiesLeft}`
         : stored.recordAttribution !== valid.recordAttribution ? `Settings saved. Recording who made changes stays ${stored.recordAttribution ? 'on' : 'off'}: it was changed elsewhere.`
-        : 'Settings saved. They apply from the next scan.');
+        : 'Settings saved. They apply from the next scan.', copiesLeft ? 20_000 : undefined);
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onUnauthorized();
       else saveError = (e as Error).message;
@@ -267,10 +274,10 @@
   let addPackageRepo = $state('');
   // Mappings are per account ("<account id>:<Worker>"), so two accounts can each have a Worker of
   // the same name. A key with only the Worker name (older configs) applies in every account.
-  const repoKey = (w: string) => (account ? `${account}:${w}` : w);
-  const repoKeys = $derived(draft ? Object.keys(draft.packageRepos).filter((k) => !k.includes(':') || (account && k.startsWith(`${account}:`))).sort() : []);
   const workerOf = (k: string) => k.slice(k.indexOf(':') + 1);
-  const unmapped = $derived(draft ? workers.filter((w) => !draft!.packageRepos[repoKey(w)] && !draft!.packageRepos[w]) : []);
+  const repoKey = (w: string) => (account ? `${account}:${w}` : w);
+  const repoKeys = $derived(draft ? Object.keys(draft.packageRepos).filter((k) => !k.includes(':') || (account && k.startsWith(`${account}:`))).sort((a, b) => compareNames(workerOf(a), workerOf(b)) || compareNames(a, b)) : []);
+  const unmapped = $derived(draft ? sortNames(workers.filter((w) => !draft!.packageRepos[repoKey(w)] && !draft!.packageRepos[w])) : []);
   const defaultOwner = $derived.by(() => {
     if (githubOwner) return githubOwner;
     if (draft) {
@@ -446,7 +453,7 @@
   });
   const hasExtraOpts = (r: { dir?: string; workspace?: string; ref?: string }) => Boolean(r.dir || r.workspace || r.ref);
 
-  const targets = $derived([...groups.map((g) => `group:${g}`), ...workers]);
+  const targets = $derived([...sortNames(groups).map((g) => `group:${g}`), ...sortNames(workers)]);
   const overrideCount = $derived(draft ? Object.keys(draft.overrides).length : 0);
 </script>
 
@@ -848,10 +855,12 @@
                             class="input pkg-repo-pick"
                             aria-label="Pick repository for {workerOf(name)}"
                             value={githubRepos.includes(entry.repo) ? entry.repo : ''}
+                            onpointerenter={() => (pickerFor = name)}
+                            onfocus={() => (pickerFor = name)}
                             onchange={(e) => { if (e.currentTarget.value) draft!.packageRepos[name].repo = e.currentTarget.value; }}
                           >
                             <option value="">GitHub repo…</option>
-                            {#each githubRepos as r (r)}<option value={r}>{r}</option>{/each}
+                            {#each pickerFor === name ? githubRepos : githubRepos.includes(entry.repo) ? [entry.repo] : [] as r (r)}<option value={r}>{r}</option>{/each}
                           </select>
                         {/if}
                         <input

@@ -2,6 +2,7 @@
 // Pure functions over Worker metadata and the account inventory.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { bucketId, bucketOf, jurisdictionLabel, resourceLabel } from '../shared/buckets';
 import { matchPattern, type Config, type Thresholds } from '../shared/config';
 import { SAFE_NAME } from '../shared/findings';
 import { fmtBytes } from '../shared/limits';
@@ -18,6 +19,7 @@ export interface StorageFact {
   name: string | null;
   /** Used without a binding (a queue with a consumer or producer, or a dead-letter queue). */
   inUse?: boolean;
+
   /** Every Worker that binds it, in scope or not. Undefined when not worked out (older callers). */
   boundBy?: string[];
   /** Last hour with any operation (from the hourly operations, not reread each scan). */
@@ -33,10 +35,20 @@ export interface InventoryFacts {
   /** False until the first full inventory refresh has run. */
   refreshed: boolean;
   storage: StorageFact[];
-  /** Per kind, since when its operations are known without a gap (ISO time). Missing kind: no activity claims. */
-  activitySince?: Partial<Record<StorageKind4, string>>;
+  /**
+   * Per kind, since when its operations are known without a gap (ISO time). Missing kind: no activity
+   * claims. R2 buckets in a jurisdiction have a date of their own: versions up to 1.1.6 did not list
+   * them, and dropped what was known of their use every day.
+   */
+  activitySince?: Partial<Record<StorageKind4 | 'r2-jurisdiction', string>>;
   routes: { id: string; pattern: string; script: string | null }[];
-  domains: { id: string; hostname: string; script: string | null }[];
+  domains: {
+    id: string; hostname: string; script: string | null;
+    /** Previews answer on <name>.<hostname>. */
+    previews?: boolean;
+    /** The hostname itself is switched off, and serves previews only. */
+    off?: boolean;
+  }[];
   /** Every Worker in the account, in scope or not. Undefined when not worked out (older callers). */
   workerNames?: Set<string>;
   /** Access applications in the account. Empty when the last list is days old; null when none was ever read. */
@@ -53,7 +65,8 @@ const DOCS = {
   flags: 'https://developers.cloudflare.com/workers/configuration/compatibility-flags/',
   sites: 'https://developers.cloudflare.com/workers/static-assets/migration-guides/migrate-from-workers-sites/',
   pricing: 'https://developers.cloudflare.com/workers/platform/pricing/',
-  previews: 'https://developers.cloudflare.com/workers/configuration/previews/',
+  previews: 'https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/',
+  domainPreviews: 'https://developers.cloudflare.com/workers/previews/custom-domains/',
   workersDev: 'https://developers.cloudflare.com/workers/configuration/routing/workers-dev/',
   access: 'https://developers.cloudflare.com/cloudflare-one/applications/configure-apps/self-hosted-public-app/',
   bindings: 'https://developers.cloudflare.com/workers/runtime-apis/bindings/',
@@ -67,23 +80,36 @@ const RECENT_HOURS = 48;
 const BINDING_TYPE: Record<StorageKind4, string> = { kv: 'kv_namespace', d1: 'd1', r2: 'r2_bucket', queues: 'queue' };
 export const STORAGE_LABEL: Record<StorageKind4, string> = { kv: 'KV namespace', d1: 'D1 database', r2: 'R2 bucket', queues: 'Queue' };
 
-/** The Workers that bind each resource, keyed "kind|id". Queues are bound by name, the rest by id. */
+/**
+ * What a binding points at, as looked up by `resourceTargets`. An R2 binding stored before
+ * jurisdictions were kept can mean any bucket of its name, so none of them is called unused until
+ * the Worker is read again.
+ */
+export function bindingTarget(b: { type: string; target?: string; jurisdiction?: string }): string | undefined {
+  if (b.type !== 'r2_bucket' || !b.target) return b.target;
+  return b.jurisdiction ? bucketId(b.target, b.jurisdiction) : `*_${b.target}`;
+}
+/** Under which targets a resource can be bound: queues by name, the rest by ID. */
+export const resourceTargets = (r: { kind: string; id: string; name: string | null }): string[] =>
+  r.kind === 'queues' ? [r.name ?? r.id] : r.kind === 'r2' ? [r.id, `*_${bucketOf(r.id).name}`] : [r.id];
+
+/** The Workers that bind each resource, keyed "kind|id". */
 export function boundByMap(
-  workers: { name: string; bindings: { type: string; target?: string }[] | null }[],
+  workers: { name: string; bindings: { type: string; target?: string; jurisdiction?: string }[] | null }[],
   storage: Pick<StorageFact, 'kind' | 'id' | 'name'>[],
 ): Map<string, string[]> {
   const byTarget = new Map<string, Set<string>>();
   for (const w of workers) {
     for (const b of w.bindings ?? []) {
-      if (!b.target) continue;
-      const k = `${b.type}|${b.target}`;
+      const target = bindingTarget(b);
+      if (!target) continue;
+      const k = `${b.type}|${target}`;
       (byTarget.get(k) ?? byTarget.set(k, new Set()).get(k)!).add(w.name);
     }
   }
   const out = new Map<string, string[]>();
   for (const s of storage) {
-    const target = s.kind === 'queues' ? s.name : s.id;
-    out.set(`${s.kind}|${s.id}`, [...(byTarget.get(`${BINDING_TYPE[s.kind]}|${target}`) ?? [])].sort());
+    out.set(`${s.kind}|${s.id}`, [...new Set(resourceTargets(s).flatMap((t) => [...(byTarget.get(`${BINDING_TYPE[s.kind]}|${t}`) ?? [])]))].sort());
   }
   return out;
 }
@@ -96,13 +122,16 @@ export function boundByMap(
 export type Activity = 'recent' | 'earlier' | 'quiet' | 'unknown';
 
 export function activityOf(s: StorageFact, inv: Pick<InventoryFacts, 'activitySince'>, now: Date, windowDays: number): Activity {
-  const since = inv.activitySince?.[s.kind];
+  const since = inv.activitySince?.[s.kind === 'r2' && bucketOf(s.id).jurisdiction ? 'r2-jurisdiction' : s.kind];
   if (!since) return 'unknown';
   const age = s.lastActiveHour ? now.getTime() - Date.parse(s.lastActiveHour) : Infinity;
   if (age < RECENT_HOURS * HOUR_MS) return 'recent';
   if (age < windowDays * DAY_MS) return 'earlier';
   return now.getTime() - Date.parse(since) >= windowDays * DAY_MS ? 'quiet' : 'unknown';
 }
+
+/** The days without operations after which storage counts as unused: no longer than what is kept. */
+const storageWindow = (inv: Pick<InventoryFacts, 'retentionDays'>, tf: (n: string) => Thresholds) => Math.min(tf('*').zombieDays, inv.retentionDays);
 
 /** in-use, idle (bound, no operations), unbound, outside (unbound but still has operations). */
 export type StorageStatus4 = 'in-use' | 'idle' | 'unbound' | 'outside';
@@ -128,9 +157,12 @@ const day = (hour: string) => hour.slice(0, 10);
  * behaviour became the default. Extend this list as Cloudflare graduates flags.
  * From 2026-08-04 Node.js compatibility is on by default (workers changelog 2026-08-04-nodejs-compat-default).
  */
-export const REDUNDANT_FLAGS: { flag: string; since: string; note: string }[] = [
+export const REDUNDANT_FLAGS: { flag: string; since: string; note: string; /** Not the default for Python Workers. */ notPython?: true }[] = [
   { flag: 'nodejs_compat_v2', since: '2024-09-23', note: 'nodejs_compat includes v2 behaviour from 2024-09-23' },
   { flag: 'nodejs_compat', since: '2026-08-04', note: 'Node.js compatibility is the default from 2026-08-04' },
+  { flag: 'enable_request_signal', since: '2026-11-17', note: 'request.signal is on by default from 2026-11-17' },
+  { flag: 'new_module_registry', since: '2026-11-17', note: 'the new module registry is the default from 2026-11-17, except for Python Workers', notPython: true },
+  { flag: 'temporal', since: '2026-12-01', note: 'the Temporal API is on by default from 2026-12-01' },
 ];
 
 export function deprecationFindings(now: Date, meta: WorkerMeta[], tf: (n: string) => Thresholds): Finding[] {
@@ -177,7 +209,8 @@ export function deprecationFindings(now: Date, meta: WorkerMeta[], tf: (n: strin
       ));
     }
     if (w.compatibilityDate) {
-      const redundant = REDUNDANT_FLAGS.filter((r) => w.compatibilityFlags.includes(r.flag) && w.compatibilityDate! >= r.since);
+      const python = w.compatibilityFlags.includes('python_workers');
+      const redundant = REDUNDANT_FLAGS.filter((r) => w.compatibilityFlags.includes(r.flag) && w.compatibilityDate! >= r.since && !(python && r.notPython));
       if (redundant.length) {
         out.push(finding(
           'deprecation', w.name, 'redundant-flags', 'info',
@@ -239,6 +272,8 @@ export interface AccessCoverage {
   entry: (worker: string, entry: string) => boolean;
   worker: (worker: string) => boolean;
   previews: (worker: string) => boolean;
+  /** Are this Worker's previews on <name>.<hostname> behind Access? */
+  domainPreviews: (worker: string, hostname: string) => boolean;
 }
 
 /**
@@ -268,11 +303,14 @@ export function accessCoverage(
   const own = (w: string) => says((a) => a.workers?.includes(w));
   const all = () => says((a) => a.allWorkers);
   const worker = (w: string) => own(w) ?? all() ?? false;
+  /** By an application for the previews' hostnames, then for this Worker's previews, and so on up to all Workers. */
+  const previewsOn = (w: string, hosts: string | null) => (hosts ? host(w, hosts.toLowerCase()) : undefined)
+    ?? says((a) => a.previewWorkers?.includes(w)) ?? own(w) ?? says((a) => a.allPreviews) ?? all() ?? false;
   return {
     worker,
     // Previews answer on <version or alias>-<worker>.<subdomain>.workers.dev.
-    previews: (w) => (subdomain ? host(w, `*-${w}.${subdomain}.workers.dev`.toLowerCase()) : undefined)
-      ?? says((a) => a.previewWorkers?.includes(w)) ?? own(w) ?? says((a) => a.allPreviews) ?? all() ?? false,
+    previews: (w) => previewsOn(w, subdomain && `*-${w}.${subdomain}.workers.dev`),
+    domainPreviews: (w, hostname) => previewsOn(w, `*.${hostname}`),
     entry: (w, e) => hostsOf(e).every((h) => host(w, h) ?? worker(w)),
   };
 }
@@ -287,7 +325,7 @@ export function entryPoints(meta: WorkerMeta[], inv: InventoryFacts): Map<string
     out.set(script, list);
   };
   for (const r of inv.routes) add(r.script, r.pattern);
-  for (const d of inv.domains) add(d.script, d.hostname);
+  for (const d of inv.domains) if (!d.off) add(d.script, d.hostname);
   for (const m of meta) if (m.workersDev && inv.workersSubdomain) add(m.name, `${m.name}.${inv.workersSubdomain}.workers.dev`);
   return out;
 }
@@ -305,7 +343,17 @@ export function exposureFindings(meta: WorkerMeta[], inv: InventoryFacts, access
   for (const w of meta) {
     if (!w.listed) continue;
     const previewsPublic = w.previewsEnabled && !access.previews(w.name);
-    const zoneEntries = [...inv.routes.filter((r) => r.script === w.name).map((r) => r.pattern), ...inv.domains.filter((d) => d.script === w.name).map((d) => d.hostname)];
+    const zoneEntries = [...inv.routes.filter((r) => r.script === w.name).map((r) => r.pattern), ...inv.domains.filter((d) => d.script === w.name && !d.off).map((d) => d.hostname)];
+    const openPreviews = inv.domains.filter((d) => d.script === w.name && d.previews && !access.domainPreviews(w.name, d.hostname)).map((d) => `*.${d.hostname}`);
+    if (openPreviews.length) {
+      out.push(finding(
+        'exposure', w.name, 'domain-previews', 'warning',
+        `Previews of this Worker are public on ${openPreviews[0]}${openPreviews.length > 1 ? ` and ${openPreviews.length - 1} more` : ''}.`,
+        { domain: openPreviews.slice(0, 3).join(', ') },
+        'Unlike previews on workers.dev, these are not marked noindex, so search engines can list them. Protect them with Cloudflare Access, or set previews_enabled = false on the custom domain.',
+        DOCS.domainPreviews,
+      ));
+    }
     if (previewsPublic && w.workersDev === false) {
       out.push(finding(
         'exposure', w.name, 'previews-without-workers-dev', 'critical',
@@ -366,19 +414,34 @@ const QUIET_HANDLERS = new Set(['fetch']);
 
 /**
  * The storage only this Worker binds, for "deleting it leaves behind ...". Two evidence keys:
- * leavesBehind for people, and _cleanup ("kind:id-or-name" separated by spaces) for the delete
- * commands. Storage that still had operations in the last 48 hours stays out of the commands.
+ * leavesBehind for people, and _cleanup ("kind:id-or-name" separated by spaces; a bucket in a
+ * jurisdiction by its ID, which holds it) for the delete commands. Storage that still had operations in the last 48 hours stays out of the commands.
  */
 function leavesBehind(only: StorageFact[] | undefined, activity: (s: StorageFact) => Activity): Record<string, string> {
   if (!only?.length) return {};
-  const ev: Record<string, string> = { leavesBehind: only.map((s) => `${STORAGE_LABEL[s.kind]} ${s.name ?? s.id}`).join(', ') };
+  const ev: Record<string, string> = { leavesBehind: only.map((s) => `${STORAGE_LABEL[s.kind]} ${resourceLabel(s)}`).join(', ') };
   const busy = only.filter((s) => activity(s) === 'recent');
-  if (busy.length) ev.stillUsed = busy.map((s) => s.name ?? s.id).join(', ');
+  if (busy.length) ev.stillUsed = busy.map(resourceLabel).join(', ');
   const keep = only.filter((s) => !busy.includes(s));
   // Names come from the Cloudflare API: one that is not a plain name becomes "?", which gets no command.
-  const ref = (s: StorageFact) => (s.kind === 'kv' ? s.id : (s.name ?? s.id));
+  const ref = (s: StorageFact) => (s.kind === 'kv' || (s.kind === 'r2' && bucketOf(s.id).jurisdiction) ? s.id : (s.name ?? s.id));
   if (keep.length) ev._cleanup = keep.map((s) => `${s.kind}:${SAFE_NAME.test(ref(s)) ? ref(s) : '?'}`).join(' ');
   return ev;
+}
+
+/**
+ * The codes of unused-storage findings that may still hold while the bindings of some Worker are not
+ * known. Left out is what the known part already answers: storage a Worker is known to bind is not
+ * unbound, and storage used in the last two days may be used by the very Worker that was not read.
+ */
+export function unjudgedStorage(now: Date, inv: InventoryFacts, tf: (n: string) => Thresholds): string[] {
+  const window = storageWindow(inv, tf);
+  return inv.storage.flatMap((s) => {
+    if (s.inUse) return [];
+    const act = activityOf(s, inv, now, window);
+    if (!s.boundBy?.length) return act === 'recent' ? [] : [`unbound-${s.kind}-${s.id}`];
+    return act === 'quiet' ? [`bound-idle-${s.kind}-${s.id}`] : [];
+  });
 }
 
 export function zombieFindings(now: Date, meta: WorkerMeta[], stats: WorkerStats[], inv: InventoryFacts, tf: (n: string) => Thresholds): Finding[] {
@@ -391,14 +454,19 @@ export function zombieFindings(now: Date, meta: WorkerMeta[], stats: WorkerStats
   // Callers that do not work out boundBy (from every Worker) fall back to the in-scope Workers.
   const fallback = inv.storage.some((s) => !s.boundBy) ? boundByMap(meta, inv.storage) : null;
   const storage = storageKnown ? inv.storage.map((s) => (s.boundBy ? s : { ...s, boundBy: fallback!.get(`${s.kind}|${s.id}`) ?? [] })) : [];
-  const resWindow = Math.min(tf('*').zombieDays, inv.retentionDays);
+  const resWindow = storageWindow(inv, tf);
   const activity = (s: StorageFact) => activityOf(s, inv, now, resWindow);
   const unused = new Set<string>();
+  // A binding stored before jurisdictions were kept fits every bucket of its name. That is enough to
+  // call none of them unused, and not enough to offer one for deletion with the Worker.
+  const buckets = new Map(meta.map((w) => [w.name, new Set((w.bindings ?? []).filter((b) => b.type === BINDING_TYPE.r2).map(bindingTarget))]));
   // Storage bound by exactly one Worker, per Worker, worked out once.
   const onlyOf = new Map<string, StorageFact[]>();
   for (const s of storage) {
     if (s.inUse || s.boundBy?.length !== 1) continue;
-    onlyOf.set(s.boundBy[0], [...(onlyOf.get(s.boundBy[0]) ?? []), s]);
+    const [owner] = s.boundBy;
+    if (s.kind === 'r2' && !buckets.get(owner)?.has(s.id)) continue;
+    onlyOf.set(owner, [...(onlyOf.get(owner) ?? []), s]);
   }
 
   for (const w of meta) {
@@ -475,17 +543,20 @@ export function zombieFindings(now: Date, meta: WorkerMeta[], stats: WorkerStats
   for (const s of storage) {
     if (s.inUse) continue;
     const name = s.name ?? s.id;
+    const label = `${STORAGE_LABEL[s.kind]} ${resourceLabel(s)}`;
+    const within = s.kind === 'r2' ? bucketOf(s.id).jurisdiction : null;
+    const jurisdiction = within && jurisdictionLabel(within);
     const act = activity(s);
     const { evidence: size, empty } = sizeFacts(s);
     const isEmpty = empty ? ' It is empty.' : '';
     const owners = s.boundBy ?? [];
     if (!owners.length) {
-      const base = `${STORAGE_LABEL[s.kind]} ${name} is not bound to any Worker.`;
+      const base = `${label} is not bound to any Worker.`;
       if (act === 'recent') {
         out.push(finding(
           'zombies', '*', `unbound-${s.kind}-${s.id}`, 'info',
-          `${STORAGE_LABEL[s.kind]} ${name} is not bound to any Worker, but it had operations on ${day(s.lastActiveHour!)}.`,
-          { [s.kind]: name, lastUsed: day(s.lastActiveHour!), stillUsed: 'yes', ...size },
+          `${label} is not bound to any Worker, but it had operations on ${day(s.lastActiveHour!)}.`,
+          { [s.kind]: name, ...(jurisdiction ? { jurisdiction } : {}), lastUsed: day(s.lastActiveHour!), stillUsed: 'yes', ...size },
           'Something outside Workers may use it (the API, an S3 client, a public URL), or a Worker that used it was removed in the last two days. Do not delete it yet: if no new operations show up for a few days, it is safe to remove.',
           DOCS.bindings,
         ));
@@ -495,7 +566,7 @@ export function zombieFindings(now: Date, meta: WorkerMeta[], stats: WorkerStats
       out.push(finding(
         'zombies', '*', `unbound-${s.kind}-${s.id}`, 'info',
         `${base}${seen}${isEmpty}`,
-        { [s.kind]: name, ...(act === 'quiet' ? { lastUsed: `none in ${resWindow} days` } : act === 'earlier' ? { lastUsed: day(s.lastActiveHour!) } : {}), ...size },
+        { [s.kind]: name, ...(jurisdiction ? { jurisdiction } : {}), ...(act === 'quiet' ? { lastUsed: `none in ${resWindow} days` } : act === 'earlier' ? { lastUsed: day(s.lastActiveHour!) } : {}), ...size },
         act === 'unknown'
           ? 'It may still be used from outside Workers (API, S3 client). If not, export what you need and delete it.'
           : 'Nothing outside Workers used it recently either. Export what you need and delete it.',
@@ -509,8 +580,8 @@ export function zombieFindings(now: Date, meta: WorkerMeta[], stats: WorkerStats
     const allUnused = owners.every((o) => unused.has(o));
     out.push(finding(
       'zombies', '*', `bound-idle-${s.kind}-${s.id}`, 'info',
-      `${STORAGE_LABEL[s.kind]} ${name} had no operations in the last ${resWindow} days, though ${owners.length === 1 ? `${shown} binds it` : `${shown} bind it`}.${allUnused ? ` ${owners.length === 1 ? 'That Worker is' : 'Those Workers are'} unused too.` : ''}${isEmpty}`,
-      { [s.kind]: name, boundTo: shown, lastUsed: `none in ${resWindow} days`, ...size },
+      `${label} had no operations in the last ${resWindow} days, though ${owners.length === 1 ? `${shown} binds it` : `${shown} bind it`}.${allUnused ? ` ${owners.length === 1 ? 'That Worker is' : 'Those Workers are'} unused too.` : ''}${isEmpty}`,
+      { [s.kind]: name, ...(jurisdiction ? { jurisdiction } : {}), boundTo: shown, lastUsed: `none in ${resWindow} days`, ...size },
       'If nothing needs it, remove the binding from each Worker\'s Wrangler config and redeploy, then delete it. Yearly jobs and backups can look idle.',
       DOCS.bindings,
     ));

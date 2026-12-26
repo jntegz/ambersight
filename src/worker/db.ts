@@ -119,6 +119,10 @@ export function upsertAccount(db: D1Database, a: { id: string; name?: string | n
     .bind(a.id, a.name ?? null, a.enabled === false ? 0 : 1, a.detectedPlan ?? null, now.toISOString(), a.enabled === undefined ? 0 : 1);
 }
 
+/** Switches off every account not in `ids`, by the table as it is when the batch runs, so the last of two overlapping saves wins. */
+export const disableOtherAccounts = (db: D1Database, ids: string[]): D1PreparedStatement =>
+  db.prepare('UPDATE accounts SET enabled = 0 WHERE enabled = 1 AND id NOT IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(ids));
+
 /** Accounts pinned with CF_ACCOUNT_ID (comma-separated), or null when not pinned. */
 export function pinnedAccounts(envValue?: string): string[] | null {
   const ids = (envValue ?? '').split(',').map((s) => s.trim()).filter(Boolean);

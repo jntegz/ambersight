@@ -1,9 +1,17 @@
-<!-- 7-day request sparkline. Orange only when the Worker has an open finding. Hover shows each day. -->
+<!-- Small trend line, requests per day unless told otherwise. Orange only when the Worker has an open finding. Hover shows each value. -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
   import { dayLabels, num } from '../lib/api';
 
-  let { values, hot = false, label, height = 32 }: { values: number[]; hot?: boolean; label: string; height?: number } = $props();
+  let { values, hot = false, label, height = 32, buckets = null, format = num }: {
+    values: number[];
+    hot?: boolean;
+    label: string;
+    height?: number;
+    /** What each value stands for, when that is not the days up to today. */
+    buckets?: string[] | null;
+    format?: (n: number) => string;
+  } = $props();
   const W = 120;
   const H = $derived(height);
   const max = $derived(Math.max(1, ...values));
@@ -14,7 +22,7 @@
   // The last value is today so far, so its segment is drawn faded rather than read as a drop.
   const done = $derived(pts.slice(0, -1).join(' '));
   const partial = $derived(pts.slice(-2).join(' '));
-  const days = $derived(dayLabels(values.length));
+  const days = $derived(buckets ?? dayLabels(values.length));
   const last = $derived(values.length - 1);
 
   let hover = $state<number | null>(null);
@@ -36,7 +44,7 @@
     {#if hover !== null}<span class="rule" style="left: {(shown / (last || 1)) * 100}%"></span>{/if}
     <span class="dot" class:open={shown === last} style="left: {(shown / (last || 1)) * 100}%; top: {y(values[shown])}px"></span>
     {#if hover !== null}
-      <span class="tip" class:right={shown > last / 2} style="left: {(shown / (last || 1)) * 100}%"><strong class="num">{num(values[shown])}</strong> · {days[shown]}{shown === last ? ' so far' : ''}</span>
+      <span class="tip" class:right={shown > last / 2} style="left: {(shown / (last || 1)) * 100}%"><strong class="num">{format(values[shown])}</strong> · {days[shown]}{shown === last ? ' so far' : ''}</span>
     {/if}
   {/if}
 </div>

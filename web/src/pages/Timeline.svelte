@@ -65,6 +65,8 @@
     incident: { label: 'Cloudflare incident', icon: 'info' },
     pages: { label: 'Pages deploy', icon: 'grid' },
   };
+  // The list was cut off: this is the oldest deploy in it.
+  const oldest = $derived((entries ?? []).find((e) => e.moreBefore));
   const workersTouched = $derived(new Set(deploys.map((e) => e.script)).size);
 
   const dayKey = (iso: string) => iso.slice(0, 10);
@@ -133,6 +135,9 @@
     </div>
   </div>
 
+  {#if oldest}
+    <p class="hint not-recorded">There were more deploys than this list holds. It goes back to {oldest.createdOn.slice(0, 16).replace('T', ' ')} UTC. Pick a shorter period, or open a Worker to see its own.</p>
+  {/if}
   {#if entries.some((e) => e.authorNotRecorded)}
     <p class="hint not-recorded">This install does not record who made each change. You can turn that on under Settings › General.</p>
   {/if}
@@ -240,8 +245,8 @@
   .id { font-size: 11px; line-height: 20px; }
 
   @media (max-width: 760px) {
-    .summary { grid-template-columns: 1fr; gap: 16px; }
-    .facts { gap: 20px; }
+    .summary { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .facts { gap: 12px 20px; flex-wrap: wrap; }
     .facts dd { font-size: 24px; line-height: 30px; }
     .entry { grid-template-columns: 52px 16px minmax(0, 1fr); padding: 12px 14px; gap: 0 10px; }
     .entry::before { left: calc(14px + 52px + 10px + 7.5px); }

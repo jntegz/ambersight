@@ -9,7 +9,8 @@ import { login } from '../src/worker/auth';
 import { setSettings, upsertAccount } from '../src/worker/db';
 import type { Env } from '../src/worker/env';
 import worker, { usageBuffer } from '../src/worker/index';
-import { LEGACY, MAX_BODY, MODERN } from '../src/worker/mcp';
+import { MAX_BODY } from '../src/worker/body';
+import { LEGACY, MODERN } from '../src/worker/mcp';
 import { checkArguments, TOOLS, toolByName } from '../src/worker/mcpTools';
 import { VERSION } from '../src/worker/version';
 import { createD1 } from './d1';
@@ -362,5 +363,15 @@ describe('MCP tools', () => {
     const token = await mint();
     const sizes = Object.fromEntries(await Promise.all(TOOLS.filter((t) => !t.required).map(async (t) => [t.name, (await call(e, token, t.name)).text.length] as const)));
     for (const [name, size] of Object.entries(sizes)) expect(size, name).toBeLessThan(16_000);
+  });
+
+  it('names the Workers whose bindings it cannot read, so an unbound resource is not taken for unused', async () => {
+    const { e, mint } = await install();
+    const token = await mint();
+    expect((await call(e, token, 'list_resources')).data).toMatchObject({ complete: false });
+    expect((await call(e, token, 'list_resources')).data).not.toHaveProperty('bindingsNotReadable');
+    await e.DB.prepare(`UPDATE workers SET detail_checked_at = ?1 WHERE account = 'acc1'`).bind(AT()).run();
+    await e.DB.prepare('DELETE FROM view_cache').run();
+    expect((await call(e, token, 'list_resources')).data).toMatchObject({ complete: false, bindingsNotReadable: ['api'] });
   });
 });

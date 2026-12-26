@@ -60,6 +60,29 @@ describe('scan queue', () => {
     expect(sent).toEqual([]);
   });
 
+  it('queues the accounts again on the next tick when the queue refused them', async () => {
+    vi.stubGlobal('fetch', fakeFetch().fn);
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { q, sent } = fakeQueue();
+    let down = true;
+    const flaky = {
+      send: q.send.bind(q),
+      sendBatch: async (ms: { body: ScanMessage }[]) => {
+        if (down) throw new Error('Queue unavailable');
+        await q.sendBatch(ms);
+      },
+    } as unknown as Queue<ScanMessage>;
+    const e = newEnv({ SCAN_QUEUE: flaky });
+    await e.DB.batch([setSettings(e.DB, { setup_done: '1' }), upsertAccount(e.DB, { id: 'acc1' }, NOW), upsertAccount(e.DB, { id: 'acc2' }, NOW)]);
+    // The failed send does not fail the tick, and does not count as an attempt.
+    expect(await scheduledRun(e, NOW)).toBeNull();
+    expect(sent).toEqual([]);
+    down = false;
+    expect(await scheduledRun(e, new Date(NOW.getTime() + 15 * 60_000))).toEqual({ queued: ['acc1', 'acc2'] });
+    expect(sent.map((m) => m.account)).toEqual(['acc1', 'acc2']);
+    logged.mockRestore();
+  });
+
   it('drops messages for accounts that are no longer watched', async () => {
     const { q, sent } = fakeQueue();
     const e = newEnv({ SCAN_QUEUE: q });
@@ -91,6 +114,81 @@ describe('digest', () => {
     expect(text).toContain('KV writes: 90%');
     expect(text).toContain('"api": 9,000 requests, 9.0x up');
     expect(html).toContain('Biggest changes in traffic');
+  });
+
+  it('compares 30 days with the 30 before although their hourly rows are pruned', async () => {
+    const e = newEnv();
+    await e.DB.batch([upsertAccount(e.DB, { id: 'acc1' }, NOW), upsertAccount(e.DB, { id: 'acc2' }, NOW)]);
+    const DAY = 86_400_000;
+    const daysFrom = (first: string) => {
+      const out: string[] = [];
+      for (let t = Date.parse(`${first}T00:00:00Z`); t <= Date.parse('2026-11-08T00:00:00Z'); t += DAY) out.push(new Date(t).toISOString().slice(0, 10));
+      return out;
+    };
+    const add = async (account: string, script: string, first: string, requests: (day: string) => number) => {
+      const days = daysFrom(first).map((day) => ({ day, requests: requests(day) }));
+      await e.DB.batch([
+        e.DB.prepare(
+          `INSERT INTO metrics_daily (account, script, day, requests)
+           SELECT ?1, ?2, json_extract(value, '$.day'), json_extract(value, '$.requests') FROM json_each(?3)`,
+        ).bind(account, script, JSON.stringify(days)),
+        // What the daily clean-up leaves with the default 30 days: a few hours of the earlier period.
+        e.DB.prepare(
+          `INSERT INTO metrics_hourly (account, script, hour, requests)
+           SELECT ?1, ?2, json_extract(value, '$.day') || 'T15:00:00Z', json_extract(value, '$.requests') FROM json_each(?3)`,
+        ).bind(account, script, JSON.stringify(days.filter((d) => d.day >= '2026-10-09'))),
+      ]);
+    };
+    await add('acc1', 'steady', '2026-09-01', () => 100);
+    await add('acc1', 'grew', '2026-09-01', (day) => (day >= '2026-10-10' ? 300 : 100));
+    // Watched only since the end of the earlier period: there is nothing to compare with.
+    await add('acc2', 'new', '2026-10-05', () => 100);
+    const digests = await digestData(e, NOW, defaultConfig(), 30);
+    const movers = (id: string) => digests.find((d) => d.id === id)!.movers;
+    expect(movers('acc1')).toEqual([{ name: 'grew', now: 9000, before: 3000 }]);
+    expect(movers('acc2')).toEqual([]);
+  });
+
+  describe('requests and errors over 30 days', () => {
+    const DAY = 86_400_000;
+    /** 1,000 requests and 1 error an hour since 1 August, by hour from `hourlyFrom` on and by day up to yesterday. */
+    const steady = async (hourlyFrom: string) => {
+      const e = newEnv();
+      const days: string[] = [];
+      for (let t = Date.parse('2026-08-01T00:00:00Z'); t < NOW.getTime(); t += DAY) days.push(new Date(t).toISOString().slice(0, 10));
+      const hours = days.flatMap((d) => Array.from({ length: 24 }, (_, h) => `${d}T${String(h).padStart(2, '0')}:00:00Z`))
+        .filter((h) => h >= hourlyFrom && Date.parse(h) < NOW.getTime());
+      await e.DB.batch([
+        upsertAccount(e.DB, { id: 'acc1' }, NOW),
+        e.DB.prepare(`INSERT INTO metrics_daily (account, script, day, requests, errors) SELECT 'acc1', 'api', value, 24000, 24 FROM json_each(?1)`).bind(JSON.stringify(days.slice(0, -1))),
+        e.DB.prepare(`INSERT INTO metrics_hourly (account, script, hour, requests, errors) SELECT 'acc1', 'api', value, 1000, 1 FROM json_each(?1)`).bind(JSON.stringify(hours)),
+      ]);
+      return e;
+    };
+    const ago = (days: number) => new Date(NOW.getTime() - days * DAY).toISOString().slice(0, 13) + ':00:00Z';
+    const read = async (e: Env, retentionDays: number, days = 30) => (await digestData(e, NOW, { ...defaultConfig(), retentionDays }, days))[0];
+    /** Within the one day at the start of the period that the daily totals cannot split. */
+    const expectWhole = (d: { requests: number; errors: number; movers: unknown[] }) => {
+      expect(d.requests).toBeGreaterThanOrEqual(30 * 24_000);
+      expect(d.requests).toBeLessThanOrEqual(31 * 24_000);
+      expect(d.errors).toBe(d.requests / 1_000);
+      expect(d.movers).toEqual([]);
+    };
+
+    it.each([7, 14, 29])('are complete when hourly history is kept for %i days', async (kept) => {
+      expectWhole(await read(await steady(ago(kept)), kept));
+    });
+
+    it('are complete while hourly history fills up after it was set to a longer time', async () => {
+      expectWhole(await read(await steady(ago(10)), 90));
+    });
+
+    it('are exact, to the hour, when the hourly history covers the period', async () => {
+      const hoursIn = (days: number) => (NOW.getTime() - Date.parse(ago(days))) / 3_600_000;
+      const whole = await steady(ago(30));
+      for (const days of [1, 7, 30]) expect((await read(whole, 30, days)).requests).toBe(Math.ceil(hoursIn(days)) * 1_000);
+      expect((await read(await steady(ago(90)), 90)).requests).toBe(Math.ceil(hoursIn(30)) * 1_000);
+    });
   });
 
   it('sends a client its own account\'s digest, only to addresses in DIGEST_TO', async () => {

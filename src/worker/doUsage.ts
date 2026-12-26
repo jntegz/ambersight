@@ -3,7 +3,7 @@
 // scans failed in between. The bill and its forecast add this up with usage that has no holes.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { CfApiError, type CfClient, type QuotaRow } from './cf';
+import { CfApiError, isTransient, type CfClient, type QuotaRow } from './cf';
 import { hourFloor, type Settings } from './db';
 
 const HOUR = 3_600_000;
@@ -25,11 +25,6 @@ export interface DoUsageRead {
   state: Settings;
 }
 
-/** An outage or a limit that the next scan may not meet, as opposed to a field or dataset the account lacks. */
-export function isTransient(e: unknown): boolean {
-  if (!(e instanceof CfApiError)) return true; // the request itself failed
-  return e.status >= 500 || e.status === 429 || /time[d ]?\s?out|try again|temporar|internal|rate limit|too many requests|unavailable right now/i.test(e.message);
-}
 
 /** The account does not serve so long or so old a window, however often it is asked. */
 const refusesWindow = (e: unknown) => e instanceof CfApiError && /range|too (?:large|long|old|far)|older than|retention|exceeds/i.test(e.message);

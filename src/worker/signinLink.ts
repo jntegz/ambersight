@@ -10,16 +10,16 @@
 //   - The token is in the URL fragment, which browsers never send to a server, and the page asks
 //     for a click before it is used, so a mail scanner that opens links cannot spend it.
 //   - Asking is limited per client (two links an hour from one address or IPv6 /64) and install-wide
-//     (one link a minute and five an hour), and Turnstile applies when it is set up. The per-client
-//     limit comes first, so one client cannot spend the install's hourly allowance. Refused
-//     requests send nothing.
+//     (one link a minute and five an hour), and Turnstile applies when it is set up. One client
+//     cannot spend the install's hourly allowance. Refused requests send nothing and store nothing,
+//     so asking from many addresses does not grow the database.
 // A link session is shorter (one day), and while passkeys exist it cannot confirm sensitive steps
 // on its own: those need a passkey (index.ts).
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { adminEventStatements, handleOf } from './adminLog';
 import { attemptKey, credentialGeneration, ensureCredSalt, newSession, readCookie, type LoginResult } from './auth';
-import { claimCooldown, configFrom, getSettings } from './db';
+import { configFrom, getSettings } from './db';
 import type { Env } from './env';
 import { emailReady, esc, operatorAddresses, sendEmail, watchedAccountIds } from './notify';
 import { safeError } from './redact';
@@ -30,6 +30,8 @@ const COOLDOWN_MS = 60_000;
 const HOUR = 3_600_000;
 const PER_HOUR = 5;
 const PER_CLIENT_HOUR = 2;
+/** Settings key: when the last link was claimed. */
+const COOLDOWN_KEY = 'cooldown:signin-link';
 /** The login_attempts row that counts links sent this hour. Client keys never start with #. */
 const HOURLY_KEY = '#signin-link';
 /** Prefix of the rows that count one client's link requests this hour (see sweepSignInState). */
@@ -46,16 +48,36 @@ export async function linkRecipients(env: Env): Promise<string[]> {
 
 type Refusal = { ok: false; status: 409 | 429 | 502; error: string };
 
-/** Claims one of this hour's links. Atomic, so concurrent requests cannot pass the limit together. */
-async function claimHourly(db: D1Database, now: number, key = HOURLY_KEY, limit = PER_HOUR): Promise<boolean> {
-  const row = await db.prepare(
+/**
+ * Claims a link for one client, or says why there is none. The minute's turn is taken in a single
+ * statement, and only while both hourly limits have room, so concurrent requests cannot pass
+ * together. Whoever gets it is alone for a minute, and only then are the links counted: a refused
+ * request writes no row.
+ */
+async function claimLink(db: D1Database, client: string, now: number): Promise<string | null> {
+  const [counts, turn] = await db.batch([
+    db.prepare('SELECT ip, fails FROM login_attempts WHERE ip IN (?1, ?2) AND window_start > ?3').bind(client, HOURLY_KEY, now - HOUR),
+    db.prepare(
+      `INSERT INTO settings (key, value)
+       SELECT ?1, ?2 WHERE NOT EXISTS (
+         SELECT 1 FROM login_attempts WHERE window_start > ?4 AND ((ip = ?5 AND fails >= ?6) OR (ip = ?7 AND fails >= ?8)))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE settings.value <= ?3
+       RETURNING key`,
+    ).bind(COOLDOWN_KEY, new Date(now).toISOString(), new Date(now - COOLDOWN_MS).toISOString(), now - HOUR, client, PER_CLIENT_HOUR, HOURLY_KEY, PER_HOUR),
+  ]);
+  if (!turn.results.length) {
+    const sent = (key: string) => (counts.results as { ip: string; fails: number }[]).find((r) => r.ip === key)?.fails ?? 0;
+    if (sent(client) >= PER_CLIENT_HOUR) return 'Two links were asked for from this address in the last hour. Check your inbox, or try again later.';
+    if (sent(HOURLY_KEY) >= PER_HOUR) return 'Five links were sent in the last hour. Try again later.';
+    return 'A link was sent less than a minute ago. Check your inbox, or try again in a minute.';
+  }
+  await db.batch([client, HOURLY_KEY].map((key) => db.prepare(
     `INSERT INTO login_attempts (ip, fails, window_start, locked_until) VALUES (?3, 1, ?1, 0)
      ON CONFLICT(ip) DO UPDATE SET
        fails = CASE WHEN window_start <= ?1 - ?2 THEN 1 ELSE fails + 1 END,
-       window_start = CASE WHEN window_start <= ?1 - ?2 THEN ?1 ELSE window_start END
-     RETURNING fails`,
-  ).bind(now, HOUR, key).first<{ fails: number }>();
-  return (row?.fails ?? limit + 1) <= limit;
+       window_start = CASE WHEN window_start <= ?1 - ?2 THEN ?1 ELSE window_start END`,
+  ).bind(now, HOUR, key)));
+  return null;
 }
 
 /**
@@ -66,13 +88,8 @@ export async function requestLink(env: Env, origin: string, ip: string, now = Da
   const db = env.DB;
   const to = await linkRecipients(env);
   if (!to.length) return { ok: false, status: 409, error: 'Sign-in links are off: e-mail is not set up, or no address in DIGEST_TO gets all-account mail.' };
-  if (!(await claimHourly(db, now, `${CLIENT_LINK_PREFIX}${attemptKey(ip)}`, PER_CLIENT_HOUR))) {
-    return { ok: false, status: 429, error: 'Two links were asked for from this address in the last hour. Check your inbox, or try again later.' };
-  }
-  if (!(await claimCooldown(db, 'cooldown:signin-link', new Date(now), COOLDOWN_MS))) {
-    return { ok: false, status: 429, error: 'A link was sent less than a minute ago. Check your inbox, or try again in a minute.' };
-  }
-  if (!(await claimHourly(db, now))) return { ok: false, status: 429, error: 'Five links were sent in the last hour. Try again later.' };
+  const refused = await claimLink(db, `${CLIENT_LINK_PREFIX}${attemptKey(ip)}`, now);
+  if (refused) return { ok: false, status: 429, error: refused };
 
   const token = hex(crypto.getRandomValues(new Uint8Array(32)));
   const browser = hex(crypto.getRandomValues(new Uint8Array(32)));

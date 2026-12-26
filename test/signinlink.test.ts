@@ -103,6 +103,43 @@ describe('asking for a sign-in link', () => {
     expect(sent).toHaveLength(5);
   });
 
+  it('stores nothing for a request it refuses, however many addresses ask', async () => {
+    const { e, sent } = env();
+    const T = Date.parse('2026-11-24T10:00:00Z');
+    const counters = async () => (await e.DB.prepare('SELECT ip, fails, window_start FROM login_attempts ORDER BY ip').all()).results;
+    const flood = async (net: string, at: number) => {
+      const before = await counters();
+      const out = await Promise.all(Array.from({ length: 50 }, (_, i) => requestLink(e, ORIGIN, `${net}.${i}`, at)));
+      expect(out.every((r) => !r.ok && r.status === 429)).toBe(true);
+      expect(await counters()).toEqual(before);
+    };
+    // Within the minute after a link, then with the hour's five links spent.
+    expect(await requestLink(e, ORIGIN, '1.1.1.1', T)).toMatchObject({ ok: true });
+    await flood('10.1.0', T + 1_000);
+    for (let i = 1; i < 5; i++) expect(await requestLink(e, ORIGIN, `10.0.0.${i}`, T + i * 61_000)).toMatchObject({ ok: true });
+    await flood('10.2.0', T + 10 * 61_000);
+    expect(await counters()).toHaveLength(6);
+    expect(sent).toHaveLength(5);
+  });
+
+  it('sends one link when many addresses ask at the same moment', async () => {
+    const { e, sent } = env();
+    const T = Date.parse('2026-11-24T10:00:00Z');
+    const out = await Promise.all(Array.from({ length: 50 }, (_, i) => requestLink(e, ORIGIN, `10.3.0.${i}`, T)));
+    expect(out.filter((r) => r.ok)).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM login_attempts').first('n')).toBe(2);
+  });
+
+  it('counts only the links that were sent against an address', async () => {
+    const { e } = env();
+    const T = Date.parse('2026-11-24T10:00:00Z');
+    expect(await requestLink(e, ORIGIN, '1.1.1.1', T)).toMatchObject({ ok: true });
+    // Pressing the button too early twice does not use up the address's two links.
+    for (const s of [10_000, 20_000]) expect(await requestLink(e, ORIGIN, '2.2.2.2', T + s)).toMatchObject({ ok: false, error: expect.stringMatching(/less than a minute/) });
+    expect(await requestLink(e, ORIGIN, '2.2.2.2', T + 61_000)).toMatchObject({ ok: true });
+  });
+
   it('does not end a link someone else asked for', async () => {
     const { e, sent } = env();
     const T = Date.parse('2026-11-24T10:00:00Z');

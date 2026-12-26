@@ -27,6 +27,8 @@
   let error = $state('');
   let preview = $state<Totals | null>(null);
   let result = $state<Totals | null>(null);
+  /** False when this browser refused to delete its offline copies. */
+  let offlineCleared = $state(true);
 
   const replaced = PERSON_DATA_CLASSES.filter((c) => c.replaced);
   const countOf = (t: Totals, id: keyof PersonDataCounts) => t.counts[id] ?? 0;
@@ -118,7 +120,7 @@
       if (totals.done) {
         identifier = '';
         preview = null;
-        void clearOfflineCopies();
+        offlineCleared = await clearOfflineCopies();
       } else {
         error = 'Not finished yet. Run it again to continue: what is already replaced stays replaced.';
       }
@@ -194,7 +196,8 @@
 
   {#if result}
     <div class="done" role="status">
-      <p><strong>{result.done ? 'Done.' : 'Partly done.'}</strong> {num(total(result))} stored {total(result) === 1 ? 'record' : 'records'} changed{#if result.done}, {num(result.cachedViews)} cached {result.cachedViews === 1 ? 'view' : 'views'} cleared, and this browser's offline copies removed{/if}.</p>
+      <p><strong>{result.done ? 'Done.' : 'Partly done.'}</strong> {num(total(result))} stored {total(result) === 1 ? 'record' : 'records'} changed{#if result.done}, {num(result.cachedViews)} cached {result.cachedViews === 1 ? 'view' : 'views'} cleared{#if offlineCleared}, and this browser's offline copies removed{/if}{/if}.</p>
+      {#if result.done && !offlineCleared}<p class="hint"><strong>This browser's offline copies could not be removed.</strong> Clear this site's data in the browser's settings. Otherwise they stop being used after 7 days.</p>{/if}
       {@render counts(result)}
       {@render settingsToChange(result)}
       <p class="hint"><strong>This could not reach:</strong></p>

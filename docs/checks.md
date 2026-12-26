@@ -1,6 +1,6 @@
 # Checks
 
-Ambersight runs 95 checks. A row that lists several IDs, one per resource kind, counts as one check per ID. Each one below lists the ID you see in the dashboard and in `config.json`, how severe it is, exactly when it fires, and what to do about it. The numbers are the defaults. Most of them can be changed globally, per group or per Worker (see [configuration.md](configuration.md)).
+Ambersight runs 104 checks. A row that lists several IDs, one per resource kind, counts as one check per ID. Each one below lists the ID you see in the dashboard and in `config.json`, how severe it is, exactly when it fires, and what to do about it. The numbers are the defaults. Most of them can be changed globally, per group or per Worker (see [configuration.md](configuration.md)).
 
 Every finding in the dashboard carries the evidence behind it, a suggested fix and a link to the matching Cloudflare docs page. When the problem goes away, the finding resolves on its own at the next scan.
 
@@ -9,10 +9,13 @@ Every finding in the dashboard carries the evidence behind it, a suggested fix a
 - [Free plan budget](#free-plan-budget)
 - [Monthly budget (Workers Paid)](#monthly-budget-workers-paid)
 - [Free plan daily limits](#free-plan-daily-limits)
+- [Cloudflare's own spending limits](#cloudflares-own-spending-limits)
+- [How many the plan allows](#how-many-the-plan-allows)
 - [Storage caps](#storage-caps)
 - [Runaway usage](#runaway-usage)
 - [Idle loops and new bursts](#idle-loops-and-new-bursts)
 - [Storage and log costs](#storage-and-log-costs)
+- [Queues](#queues)
 - [Errors and limits](#errors-and-limits)
 - [Cron health](#cron-health)
 - [Bad deploys and rollouts](#bad-deploys)
@@ -46,6 +49,26 @@ Cloudflare's spending limit for Workers Paid covers only requests and CPU time a
 | Check | Severity | Fires when | What to do |
 | --- | --- | --- | --- |
 | `budget:monthly-budget` | Warning at 80% of the budget, or when the month-end forecast passes it (after 3 days of usage); critical past it | Workers Paid, with a monthly budget set for the account in **Settings › Accounts**. The estimate uses list prices and comes within the hour. | Open **Analytics › Cost** to see which Workers and products drive the spend, and look for runaway findings. |
+
+## Cloudflare's own spending limits
+
+A [spending limit](https://developers.cloudflare.com/billing/manage/spend-management/) set in Cloudflare's billing settings stops the whole product in the account when it is reached. Ambersight reads the limits and the spend Cloudflare reports with them every 6 hours, and with every scan once half of one is spent. Workers Paid only. Alerts must go out before the limit is reached: after that Ambersight is stopped too, if it runs in the same account.
+
+| Check | Severity | Fires when | What to do |
+| --- | --- | --- | --- |
+| `budget:spend-limit-workers` | Warning at 80%, critical at 90% | The spend on Workers requests and CPU time is close to the limit that stops every Worker, or has reached it. An e-mail alert, which stops nothing, gives a warning once it is passed. | Find the cause under **Analytics › Cost**. If the spend is expected, raise the limit under **Billing › Spend Management** in the Cloudflare dashboard. |
+| `budget:spend-limit-durable-objects` | Same | The same for the limit on Durable Objects. | Same. |
+
+When Cloudflare gives no figure for the current billing period, the checks say nothing. Needs *Billing Read*, which the pre-filled token link includes.
+
+## How many the plan allows
+
+Counted from lists every scan already reads.
+
+| Check | Limit | Severity | What to do |
+| --- | --- | --- | --- |
+| `budget:workers-count` | 100 Workers per account on Free, 500 on Paid | Info at 80%, warning at the limit | At the limit, a deploy that creates a Worker fails. Delete the ones nobody uses. On Paid, Cloudflare can raise the limit; an account that has more than 500 gets no finding. |
+| `budget:d1-count` | 10 D1 databases on Free | Same | Delete unused databases, or move to Workers Paid. |
 
 ## Free plan daily limits
 
@@ -83,7 +106,7 @@ Read once a day with the inventory: the size of each D1 database, KV namespace a
 
 ## Runaway usage
 
-These compare a Worker's **last full hour** with its **median hour over the past 7 days**, or with the median of the **same hour of day** over those days when that is higher, so a nightly batch or a daily peak is judged against its own hour. A spike that no deploy explains names the binding removal or audit log change in the 6 hours before it. A Worker needs 72 hours of history before they apply, so a new install stays quiet for its first three days. Each one also has a floor, so a Worker that goes from 3 requests to 30 does not raise an alarm.
+These compare a Worker's **last full hour** with its **median hour over the past 7 days**, or with the median of the **same hour of day** over those days when that is higher, so a nightly batch or a daily peak is judged against its own hour. A spike that no deploy explains names the binding removal or audit log change in the 6 hours before it. A Worker needs 72 hours of history before they apply, so a new install stays quiet for its first three days. The busy hours of the current rise do not count as usual, so a loop that goes on stays reported and does not become its own baseline; a level held for three days does. Each one also has a floor, so a Worker that goes from 3 requests to 30 does not raise an alarm.
 
 Cloudflare's spending limit for Workers Paid covers only requests and CPU time and is not an exact maximum. Until it lands, a loop, a retry storm or a crawler is billed for every hour it runs, which makes these the checks that save money.
 
@@ -102,8 +125,8 @@ The 5x baseline needs three days of history and cannot see a loop that starts on
 | Check | Severity | Fires when | What to do |
 | --- | --- | --- | --- |
 | `usage:idle-loop-do`, `-queues`, `-d1`, `-kv`, `-r2` | Critical on Paid, warning on Free | For each of the last 3 full hours, a Durable Object namespace, queue, database, namespace or bucket did at least 2,000 operations while the Workers bound to it served fewer than 1 request per 100 operations. On Paid the finding gives the cost per hour. | This is the shape of an alarm that always sets the next alarm, a queue consumer that fails and retries every message, or a cron that never finishes. Find it before it runs all night. |
-| `runaway:new-worker-burst` | Critical on Paid, warning on Free | A Worker with under 72 hours of history served at least 50,000 requests in the last hour. | If the traffic is not expected, look for a loop or a crawler. |
-| `usage:new-resource-burst-kv`, `-d1`, `-r2`, `-queues`, `-do` | Same | A resource with under 72 hours of history had at least 100,000 operations in the last hour. | Look for a loop reading or writing in a hot path. |
+| `runaway:new-worker-burst` | Critical on Paid, warning on Free | A Worker that has nothing to be compared with served at least 50,000 requests in the last hour: it is less than 72 hours old, or it had traffic in fewer than 3 hours of the past week before the current rise. | If the traffic is not expected, look for a loop or a crawler. |
+| `usage:new-resource-burst-kv`, `-d1`, `-r2`, `-queues`, `-do` | Same | A resource with under 72 hours of history, or with operations in fewer than 3 hours of the past week before the current rise, had at least 100,000 operations in the last hour. | Look for a loop reading or writing in a hot path. |
 
 Threshold settings: `newWorkerHourlyRequests` (50,000), `newResourceHourlyOps` (100,000).
 
@@ -118,17 +141,28 @@ The same 5x rule as runaway usage, applied to storage operations and Durable Obj
 | `usage:ops-spike-r2` | Critical | R2 operations on one bucket: same rule. | Same. |
 | `usage:ops-spike-queues` | Critical | Queue operations on one queue: same rule. | Check for a consumer that fails and retries every message. |
 | `usage:ops-spike-do` | Critical | Durable Object requests: same rule. | Look for an alarm or a client that reconnects in a loop. |
-| `usage:logs-full-sampling` | Info | A Worker has logs on at 100% sampling and serves at least 10,000 requests a day. The finding estimates GB a month, and on Paid the cost past the included 50 GB. | From 1 December 2026, logs and traces are billed per GB. Lower `head_sampling_rate` if you do not need every request. |
-| `usage:logs-free-allowance` | Info at 70% of 0.5 GB a day, warning above it | Free plan only. The estimated log volume of all Workers is close to or over the 0.5 GB a day that Free accounts ingest from 1 December 2026. Past it, logs stop being stored until 00:00 UTC; the finding says around what time. | Lower `head_sampling_rate` on the busiest Workers, so the logs you need are kept. The estimate assumes about 1.5 KB per event. |
+| `usage:logs-full-sampling` | Info | A Worker has logs on at 100% sampling and serves at least 10,000 requests a day. The finding estimates GB a month, and on Paid the cost past the included 50 GB of ingestion ($0.25 per GB) and 10 GB of storage ($0.10 per GB a month, for the 7 days logs are kept). | Since 1 December 2026, logs and traces are billed per GB. Lower `head_sampling_rate` if you do not need every request. |
+| `usage:logs-free-allowance` | Info at 70% of 0.5 GB a day, warning above it | Free plan only. The estimated log volume of all Workers is close to or over the 0.5 GB a day that Free accounts can ingest. Past it, logs stop being stored until 00:00 UTC; the finding says around what time. | Lower `head_sampling_rate` on the busiest Workers, so the logs you need are kept. The estimate assumes about 1.5 KB per event. |
 | `usage:d1-inefficient-query` | Info, warning at 100 million rows read a day | Once a day: a D1 query read at least 1 million rows in 24 hours, and at least 100 rows for every row it returned. The finding shows the query's shape: parameters and every literal value appear as `?`, and comments are removed. | Add an index on the columns in its `WHERE` or `ORDER BY`. D1 bills rows read. |
+| `usage:d1-missing-index` | Info, warning when Cloudflare gives it high priority | Once a day: Cloudflare [suggests an index](https://developers.cloudflare.com/d1/observability/metrics-analytics/index-recommendations/) for a D1 database. The finding shows the `CREATE INDEX` statement and the rows the queries it would help read in a day. A suggestion Cloudflare does not repeat expires after 7 days. | Test the statement on a copy, then add it as a migration: Cloudflare's AI writes it and does not check it against your tables. There are no suggestions when D1 Insights is switched off for the account. |
 | `usage:logpush-on` | Info | Logpush is on for a Worker. | Make sure the destination, and what it costs, is still wanted. |
+
+## Queues
+
+Read with every scan, only on accounts that have queues.
+
+| Check | Severity | Fires when | What to do |
+| --- | --- | --- | --- |
+| `usage:queue-dead-letter` | Warning | Messages wait in a queue that another queue sends its failed messages to. If a consumer reads it, only when the oldest one has waited for more than an hour. A scan asks about at most 10 of these queues; with more, they take turns. | Find the error in the logs of the original queue's consumer, fix it, and send the messages again. If nothing reads the queue, Cloudflare deletes them when the queue's retention period ends; the finding says when that is. |
+| `usage:queue-messages-lost` | Warning | In the last 24 hours, messages failed every retry and were deleted, because the queue has no dead-letter queue. | Find the error, and set `dead_letter_queue` on the consumer. |
+| `usage:queue-backlog` | Warning | The average number of messages waiting grew in each of the last 4 full hours, at least doubled in that time, and is at least 100. | Look for errors and retries in the consumer's logs, then raise `max_batch_size` or `max_concurrency`. |
 
 ## Errors and limits
 
 | Check | Severity | Fires when | What to do |
 | --- | --- | --- | --- |
 | `errors:error-rate` | Warning at 2%, critical at 10% | At least 2% of a Worker's requests failed in the last 24 hours. Workers with fewer than 50 requests are skipped. | Open the Worker in Workers Observability and look at the most frequent exception. |
-| `errors:error-baseline` | Warning | The 24-hour error rate is 3x what the Worker had in the 6 days before, with at least 10 errors and a rate of at least 0.5%. Not raised when `error-rate` already fired. | Something changed. Check recent deploys, then the most frequent exception. This catches a Worker that normally runs at 0.1% and is now at 0.8%, which the fixed 2% line would miss. |
+| `errors:error-baseline` | Warning | The 24-hour error rate is 3x what the Worker had in the 6 days before, with at least 10 errors and a rate of at least 0.5%. A Worker that had no errors at all in those days is measured as if it had one. Not raised when `error-rate` already fired. | Something changed. Check recent deploys, then the most frequent exception. This catches a Worker that normally runs at 0.1% and is now at 0.8%, which the fixed 2% line would miss. |
 | `errors:resource-limit` | Warning | Any invocation hit the CPU or memory limit in the last 24 hours. | Profile the slow path, or move heavy work to a Queue or a Workflow. |
 | `errors:cpu-near-limit` | Info | Free plan only. The p99 CPU time is at least 80% of the 10 ms limit, and nothing has hit the limit yet. | Requests over the limit fail with Error 1102. Trim CPU work before traffic grows. |
 | `errors:subrequests-near-limit` | Warning | Free plan only. Over 24 hours, invocations made 40 or more subrequests on average (Free allows 50 per invocation). | Only the average is known, so some invocations are probably over the limit already, and the 51st fetch throws. Batch calls, cache results, or move fan-out work to a Queue. |
@@ -137,13 +171,13 @@ Threshold settings: `errorWarn` (0.02), `errorCritical` (0.1), `errorBaselineMul
 
 ## Cron health
 
-Ambersight reads each Worker's cron expressions and counts how many runs should have happened in the last 24 hours. After a deploy that changes a schedule, it expects runs only from the next full hour.
+Ambersight reads each Worker's cron expressions and counts how many runs should have happened in the last 24 hours. After a deploy that changes a schedule, it expects runs only from the next full hour. Weekdays are read as Cloudflare numbers them, `1` for Sunday to `7` for Saturday, and `L`, `W` and `#` work in the day fields. An expression it cannot read is left out of the count.
 
 | Check | Severity | Fires when | What to do |
 | --- | --- | --- | --- |
-| `cron:missed-runs` | Warning. Critical when 2 or more runs were missed and the last 2 slots both went wrong. | Fewer runs happened than the schedule expects. | Check that the Cron Trigger is still attached and the `scheduled()` handler is deployed. |
+| `cron:missed-runs` | Warning. Critical when 2 or more runs were missed and the last 2 slots both went wrong. | Fewer runs happened than the schedule expects. For a Worker that runs at least twice an hour, single runs that Cloudflare skipped do not count: at most one in an hour, and 1% of the day's runs. If a schedule that does not run every hour was due in the same hour, the miss is reported, because runs are counted by the hour and it may have been that one. | Check that the Cron Trigger is still attached and the `scheduled()` handler is deployed. |
 | `cron:failed-runs` | Warning. Critical when 2 or more runs failed and the last 2 slots both went wrong. | One or more scheduled runs ended in an error. | Look at the scheduled invocations in Workers Observability for the exception. |
-| `cron:cron-cpu-near-limit` | Warning | A scheduled run used at least 80% of its CPU limit: 10 ms on Free. On Paid, the limit the Worker sets with `limits.cpu_ms`, or 30 seconds by default. | Runs over the limit are cancelled. Split the job into smaller steps or move it to a Queue. On Paid you can raise `limits.cpu_ms` to 5 minutes. |
+| `cron:cron-cpu-near-limit` | Warning | A scheduled run used at least 80% of its CPU limit: 10 ms on Free. On Paid, the limit the Worker sets with `limits.cpu_ms`; without one, 30 seconds, or 15 minutes when the schedule runs at most once an hour. | Runs over the limit are cancelled. Split the job into smaller steps or move it to a Queue. On Paid you can raise `limits.cpu_ms` to 5 minutes. |
 | `cron:cron-count` | Info at 80% of the plan limit, warning at the limit | The account uses 4 of 5 Cron Triggers (Free) or 800 of 1,000 (Paid). | At the limit, new schedules are rejected. Combine schedules into one Worker or remove unused ones. |
 
 If Cloudflare returns no scheduled runs at all, not even for Ambersight's own cron, the cron checks pause and keep their current findings instead of raising a missed run for every Worker. See [troubleshooting.md](troubleshooting.md#cron-checks-paused).
@@ -175,7 +209,7 @@ Threshold setting: `rolloutMaxHours` (24).
 | `deprecation:old-compat-date` | Warning | The `compatibility_date` is 12 months old or more. | Read the compatibility flags changelog since that date, update the date and test. |
 | `deprecation:legacy-usage-model` | Warning | The Worker reports the `bundled` or `unbound` usage model. | Both were replaced by Standard pricing. Remove `usage_model` from your Wrangler config and redeploy. |
 | `deprecation:workers-sites` | Warning | The Worker has a `__STATIC_CONTENT` binding, meaning it serves files with Workers Sites. | Move to Workers Static Assets: replace the `[site]` block with an `assets` directory. |
-| `deprecation:redundant-flags` | Info | A compatibility flag does nothing at the Worker's compatibility date because its behaviour became the default. Today this covers `nodejs_compat_v2` from 2024-09-23, and `nodejs_compat` from 2026-08-04, when Node.js compatibility became the default. | Remove the flag from `compatibility_flags`. |
+| `deprecation:redundant-flags` | Info | A compatibility flag does nothing at the Worker's compatibility date because its behaviour became the default. Today this covers `nodejs_compat_v2` from 2024-09-23, `nodejs_compat` from 2026-08-04, `enable_request_signal` and `new_module_registry` from 2026-11-17 (the latter not for Python Workers), and `temporal` from 2026-12-01. | Remove the flag from `compatibility_flags`. |
 
 Threshold setting: `compatAgeMonths` (12).
 
@@ -185,6 +219,7 @@ Threshold setting: `compatAgeMonths` (12).
 | --- | --- | --- | --- |
 | `exposure:previews-without-workers-dev` | Critical | Preview URLs are public and not behind Cloudflare Access, although `workers.dev` is off. People often assume turning off `workers.dev` turns off previews too. It does not. | Set `preview_urls = false`, or put previews behind Cloudflare Access. |
 | `exposure:preview-urls` | Warning | Every version of the Worker gets a public preview URL that Cloudflare Access does not cover. | Set `preview_urls = false` unless you share previews on purpose. To fix the whole group at once: **Workers & Pages › Protect all Workers › Enable Access › Previews only**. |
+| `exposure:domain-previews` | Warning | Previews are switched on for one of the Worker's custom domains, so they answer on `<name>.<hostname>`, and Cloudflare Access does not cover them. Unlike previews on `workers.dev`, they are not marked `noindex`, so search engines can list them. | Set `previews_enabled = false` for the custom domain, or put previews behind Cloudflare Access. |
 | `exposure:workers-dev-duplicate` | Warning | The Worker answers on `workers.dev` and also on a route or custom domain. | Requests on `workers.dev` skip your zone settings, such as WAF rules and Access. Set `workers_dev = false` if you do not use it. |
 | `exposure:workers-dev-public` | Info | The Worker answers only on `workers.dev`, without Cloudflare Access. | Fine if you meant it. Set `workers_dev = false` for internal Workers. |
 | `exposure:pages-dev-public` | Info | A Pages project has a custom domain, and its `*.pages.dev` address still answers. | Requests to `pages.dev` skip your zone's WAF, bot and rate-limiting rules. Redirect it to your domain with a Bulk Redirect, or put it behind Cloudflare Access. |
@@ -216,16 +251,16 @@ All of these are info-level housekeeping. They stay folded away in the overview 
 | `zombies:orphan-domain` | Info | A custom domain points at a Worker that no longer exists. | Remove the custom domain. |
 | `zombies:unbound-kv` | Info | A KV namespace is not bound to any Worker. When storage operations are tracked, the finding adds when it was last used (from any source, not only Workers), its size and whether it is empty. If it had operations in the last 48 hours it says so and gives no delete command: something outside Workers may still use it. | Check **Last used**. "None in 30 days" means nothing touched it, from Workers or anywhere else; export what you need and delete it. |
 | `zombies:unbound-d1` | Info | A D1 database is not bound to any Worker. | Same. |
-| `zombies:unbound-r2` | Info | An R2 bucket is not bound to any Worker. | Same. R2 is often used through its S3 API, so check before deleting. |
+| `zombies:unbound-r2` | Info | An R2 bucket is not bound to any Worker. A bucket in a jurisdiction (EU, US) is named with it, because one outside it can have the same name. | Same. R2 is often used through its S3 API, so check before deleting. |
 | `zombies:unbound-queues` | Info | A queue has no producer, no consumer and is not a dead-letter queue. | Same. |
 | `zombies:bound-idle-kv` | Info | A KV namespace is bound to at least one Worker but had no operations in the last 30 days (only once Ambersight has tracked that long). Storage bound only to one unused Worker is listed on that Worker's finding instead. | Remove the binding from each Worker's Wrangler config and redeploy, then delete it. |
 | `zombies:bound-idle-d1` | Info | The same for a D1 database. | Same. |
 | `zombies:bound-idle-r2` | Info | The same for an R2 bucket. | Same. |
 | `zombies:bound-idle-queues` | Info | The same for a queue (not one with a consumer). | Same. |
 
-**Is it safe to remove?** "Not bound" alone does not prove it: storage can be used through the API, an S3 client or a public URL. So Ambersight also keeps the last hour each KV namespace, D1 database, R2 bucket and queue had operations, from any source, and shows it as **Last used** with the size. This needs the usage checks on (the default) and costs no extra API calls: it comes from the operations the scan already reads. "No operations in 30 days" is only said for a kind (KV, D1, R2 or queues) whose operations Ambersight has read without a gap for those 30 days: a failed dataset, a kind skipped because the scan ran out of API budget, the usage checks being off or two days without a scan start the count again, and until then the finding makes no claim about use. The stored time is updated at most every 6 hours per resource, so it costs a handful of D1 rows a day.
+**Is it safe to remove?** "Not bound" alone does not prove it: storage can be used through the API, an S3 client or a public URL. So Ambersight also keeps the last hour each KV namespace, D1 database, R2 bucket and queue had operations, from any source, and shows it as **Last used** with the size. This needs the usage checks on (the default) and costs no extra API calls: it comes from the operations the scan already reads. "No operations in 30 days" is only said for a kind (KV, D1, R2 or queues) whose operations Ambersight has read without a gap for those 30 days: a failed dataset, a kind skipped because the scan ran out of API budget, the usage checks being off or two days without a scan start the count again, and until then the finding makes no claim about use. R2 buckets in a jurisdiction have a count of their own. Looking at a bucket is not using it: `HeadBucket`, which a deploy sends for every bucket the Worker binds, and reading a bucket's settings do not move **Last used**. The stored time is updated at most every 6 hours per resource, so it costs a handful of D1 rows a day.
 
-**Cleaning up a Worker.** `zombies:no-traffic` and `zombies:never-deployed` list under **Leaves behind** the storage that only that Worker binds, and **How to remove it** adds the commands for it after `wrangler delete`. Storage that still had operations in the last 48 hours is listed but gets no command. Bindings are read from every Worker in the account, so storage another (out-of-scope) Worker uses is never listed.
+**Cleaning up a Worker.** `zombies:no-traffic` and `zombies:never-deployed` list under **Leaves behind** the storage that only that Worker binds, and **How to remove it** adds the commands for it after `wrangler delete`. Storage that still had operations in the last 48 hours is listed but gets no command. Bindings are read from every Worker in the account, so storage another (out-of-scope) Worker uses is never listed. Nor is an R2 bucket when it is not clear which jurisdiction the binding means, until the Worker's bindings are read again.
 
 **Cleaning up after a deleted Worker.** Deleting a Worker leaves its KV namespaces, D1 databases, R2 buckets and queues in place. After the next inventory refresh (once a day by default) they show up under **Housekeeping** as not bound to any Worker. Each of these findings has a **How to remove it** section with the exact command, such as `npx wrangler d1 export old-db --remote --output=old-db-backup.sql` and then `npx wrangler d1 delete old-db`. Ambersight is read-only and never runs them. Routes and custom domains left pointing at deleted Workers get the dashboard or API step instead.
 
@@ -258,7 +293,7 @@ Read once a day with the inventory (needs *Pages Read*). Pages Functions count t
 | `security:cert-expiring` | Warning at 7 days, critical at 2 | An active edge certificate expires soon. Managed certificates renew about 30 days ahead, so this one is not renewing. | Check its validation in **SSL/TLS › Edge Certificates**. Upload a renewed one if it is a custom certificate. |
 | `security:cert-failed` | Critical when expired, otherwise warning | A certificate pack is expired or timed out, and no other active pack covers its hostnames. | Visitors see TLS errors. Check DNS validation records, CAA records and whether the hostname is still proxied. |
 | `security:cert-pending` | Warning | A certificate is stuck in validation with an error. | Fix the error shown, usually a missing TXT record or a CAA record that blocks the certificate authority. |
-| `security:dangling-pages` | Critical | A DNS record points at `<name>.pages.dev`, and the account has no Pages project of that name. | Anyone can create a project with that name and serve content on your hostname. Delete the record. |
+| `security:dangling-pages` | Critical | A DNS record points at `<name>.pages.dev`, and no Pages project of the account has that address. Only checked when the whole list of projects was read. | Anyone can create a project with that name and serve content on your hostname. Delete the record. |
 | `security:dangling-workers-dev` | Warning | A DNS record points at `<worker>.<your-subdomain>.workers.dev`, and that Worker no longer exists. | Requests to the hostname fail. Delete the record or deploy the Worker again. |
 
 The audit log is read every 6 hours (it needs *Account Settings Read*, which the token already has). Certificates and DNS records are read per zone on a rotating cursor, a few zones per scan, each zone at least once a day (*SSL and Certificates Read*, *DNS Read*). The dangling Pages check waits until the Pages project list has loaded once, so a missing permission cannot make every record look dangling.
@@ -278,7 +313,7 @@ The audit log is read every 6 hours (it needs *Account Settings Read*, which the
 | Check | Severity | Fires when | What to do |
 | --- | --- | --- | --- |
 | `packages:outdated` | Warning if a direct runtime dependency is a major version behind, otherwise Info | One or more direct dependencies whose lockfile entry shows they came from the public npm registry are behind its latest release. Major gaps in `devDependencies` alone stay Info. | Run `npm outdated` (or `pnpm`/`yarn`/`bun outdated`) in the repository and update. Read the changelog of each major version first. |
-| `packages:lockfile-unreadable` | Warning | The lockfile could not be read: missing file at that path, no access, the repository moved, an unsupported lockfile version (e.g. npm `lockfileVersion` 1), a file over 8 MB, a missing monorepo workspace, or a repository outside `GITHUB_REPO_ALLOWLIST`. | Check the repository, lockfile format, folder, workspace and branch in Settings, and that `GITHUB_TOKEN` can read the repository. |
+| `packages:lockfile-unreadable` | Warning | The lockfile could not be read: missing file at that path, no access, the repository moved, an unsupported lockfile version (e.g. npm `lockfileVersion` 1), a file over 8 MB, a missing monorepo workspace, or a repository outside `GITHUB_REPO_ALLOWLIST`. Outdated and vulnerable packages found in the last lockfile that could be read stay reported until one can be read again. | Check the repository, lockfile format, folder, workspace and branch in Settings, and that `GITHUB_TOKEN` can read the repository. |
 | `packages:vulnerable` | Critical for a critical or high advisory on a runtime dependency, otherwise Warning. **Off by default** (`modules.packagesOsv`). | One or more locked public-registry direct dependencies match a known security advisory reported by `api.osv.dev`. | Update the affected packages to a fixed version, test with `wrangler dev`, commit the lockfile and deploy. |
 
 **What is compared.** Only a package whose lockfile entry was resolved from the public npm registry under its own name is looked up on npm or OSV.dev. A package from a private registry, a Git URL, a local path, a workspace link or an alias, or one with no recorded source, is listed as **not compared**: its name is not sent anywhere and it gets no update or vulnerability advice, because a package of the same name on npm is not an update to it. (Note: `pnpm-lock.yaml` omits the registry host for default-registry packages; explicit non-npmjs tarballs, `git`, `directory`, `link:`, `file:`, `workspace:` and `npm:` aliases are marked not compared.) Rows stored by an older version have no source yet: until the lockfile is read again, which the first scans after the upgrade do, they keep their comparison with the version already stored, and nothing new is looked up for them.
@@ -339,6 +374,7 @@ When you switch a check off, its open findings resolve, the same as if you had f
 | --- | --- |
 | Everything | Workers Scripts, Account Analytics |
 | Free plan budget | Billing, to detect the plan. Without it, set the plan in **Settings › General**. |
+| Cloudflare's own spending limits | Billing |
 | Storage and log costs, unbound storage | Workers KV Storage, D1, Workers R2 Storage, Queues |
 | Exposure, orphaned routes and domains | Workers Routes, Zone |
 | Seeing which Workers and previews are behind Cloudflare Access, and the Access coverage check | Access: Apps and Policies. Optional and not in the pre-filled token link; add it by hand if you use Access. |

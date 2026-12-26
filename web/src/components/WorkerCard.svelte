@@ -3,7 +3,7 @@
 <script lang="ts">
   import { findingSentence } from '../../../src/shared/findings';
   import type { WorkerSummary } from '../../../src/shared/types';
-  import { num, pct, timeAgo, workerId } from '../lib/api';
+  import { num, pct, timeAgo, workerHref, workerId } from '../lib/api';
   import { entryLink } from '../lib/links';
   import Icon from './Icon.svelte';
   import Sparkline from './Sparkline.svelte';
@@ -19,7 +19,7 @@
 <article class="card worker" class:hot class:critical id={workerId(worker.name)}>
   <header>
     <span class="dot" title={status}><span class="sr-only">{status}</span></span>
-    <h3 class="mono" title={worker.name}>{worker.name}</h3>
+    <h3 class="mono" title={worker.name}><a href={workerHref(worker.name)}>{worker.name}</a></h3>
     {#if hot}<span class="score num" title="Attention score: critical 10, warning 3, info 1">{worker.score}</span>{/if}
   </header>
   <div class="stats">
@@ -69,6 +69,8 @@
   header { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tone); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 20%, transparent); }
   h3 { flex: 1; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  h3 a { color: inherit; text-decoration: none; }
+  h3 a:hover { text-decoration: underline; }
   .score { min-width: 24px; padding: 0 8px; border-radius: 999px; background: var(--chip); color: var(--chip-text); font-size: 12px; line-height: 20px; font-weight: 600; text-align: center; cursor: help; }
   .critical .score { background: color-mix(in srgb, var(--critical) 14%, transparent); color: var(--critical); }
   .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }

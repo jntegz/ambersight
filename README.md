@@ -26,19 +26,20 @@ You have a dozen Workers, maybe fifty. One is quietly burning through the free p
 
 The Cloudflare dashboard shows you each Worker on its own. **Ambersight shows you the fleet** and tells you which Workers need attention, and why, in plain sentences.
 
-It runs as **one Worker in your own Cloudflare account**. Every hour it reads your Workers' settings and metrics with a read-only API token, runs 95 checks, and gives you a ranked list of what to fix. One install can watch every account the token can see. Alerts go to e-mail, Slack, Discord, Telegram or any webhook.
+It runs as **one Worker in your own Cloudflare account**. Every hour it reads your Workers' settings and metrics with a read-only API token, runs 104 checks, and gives you a ranked list of what to fix. One install can watch every account the token can see. Alerts go to e-mail, Slack, Discord, Telegram or any webhook.
 
 - **On the Free plan**, the risk is an outage. Past 100,000 requests in a day, your Workers answer with Error 1027 until midnight UTC (only a route set to fail open skips its Worker instead), and the same goes for 1,000 KV writes, 5 million D1 rows read and the other daily limits. Ambersight warns you at 70% and again at 90% of each one, with the time you will hit it at today's pace.
 - **On Workers Paid**, the risk is the bill. Cloudflare's spending limit covers only requests and CPU time, and it is not an exact maximum: usage goes on while the block catches up, and when it lands, every Worker in the account stops. Until then, a loop, a retry storm or a crawler is billed for every hour it runs. Ambersight compares each Worker's last hour with its usual hour and alerts you at 5x, for requests, CPU time, subrequests and D1, KV, R2, Queues and Durable Object operations. It also catches Durable Object or Queue work that runs while nobody uses the app, and shows the estimated bill in dollars.
 
-> **New in 1.1.6**
-> - **Ask an AI assistant about your Workers**: a read-only MCP server for Claude Code, Cursor and others, with the API tokens you already have. See [docs/mcp.md](docs/mcp.md).
-> - **Much faster pages**: one to three trips to the database instead of up to eleven, and the setup wizard tells you when the database is on another continent.
-> - **Cloudflare Access is recognised** on a whole Worker, its previews or all Workers. Add the optional *Access: Apps and Policies Read* permission if you use Access.
-> - **Durable Object duration and rows** count in the estimated bill, and have their own Free plan checks.
-> - **Copy findings and packages** as text, to paste into an AI assistant or a ticket.
-> - **More reliable package findings**: each one names the repository it was read from and the fix for your release line.
-> - **The AI digest summary works again**, with a model Cloudflare has not retired. Read the [upgrade notes and the full list](CHANGELOG.md#116-2026-12-04).
+> **New in 1.1.7**
+> - **Cloudflare's own spending limits**: a warning at 80% and 90%, before Cloudflare stops every Worker in the account.
+> - **Queues**: messages waiting in a dead-letter queue, messages lost for good, and queues that fill faster than they are emptied.
+> - **D1 indexes** Cloudflare suggests, with the exact statement.
+> - **More accurate numbers**: rough estimates from Cloudflare no longer replace exact ones, a failed read no longer looks like "nothing there", and the estimated bill follows Cloudflare's rounding and daily allowances.
+> - **Fewer false alarms** about missed cron runs, unused R2 buckets and scheduled CPU limits. R2 buckets in the EU jurisdiction are listed.
+> - **Faster**: scans read five things at a time, and the first page loads half as much JavaScript. Read the [upgrade notes and the full list](CHANGELOG.md#117-2026-12-26).
+>
+> **New in 1.1.6:** a read-only [MCP server](docs/mcp.md) for AI assistants, much faster pages, Cloudflare Access on whole Workers, Durable Object costs in the bill, and findings you can copy as text. See the [changelog](CHANGELOG.md#116-2026-12-04).
 >
 > **New in 1.1.5:** passkeys, e-mailed sign-in links, package repositories taken from Workers Builds, and client mail that names each account by its label. See the [changelog](CHANGELOG.md#115-2026-11-24).
 >
@@ -72,7 +73,8 @@ It runs as **one Worker in your own Cloudflare account**. Every hour it reads yo
 | **Storage caps** | a D1 database nears 500 MB (Free) or its 10 GB hard cap (Paid), or KV, R2 or Durable Object storage nears the account limit. |
 | **Runaway usage** | requests, CPU time, subrequests, D1, KV, R2, Queues or Durable Objects jump to 5x their usual hourly level, or a brand-new Worker bursts. On Workers Paid this is the alert that saves money: Cloudflare's spending limit covers only requests and CPU time and is not an exact maximum. |
 | **Idle loops** | Durable Objects, a queue or a database stay busy for hours while the Workers using them get almost no requests: an alarm or retry loop. |
-| **Cost** | on Workers Paid: the estimated bill so far this month, the month-end forecast, the costliest Workers, and dollars on every runaway alert. |
+| **Cost** | on Workers Paid: the estimated bill so far this month, the month-end forecast, the costliest Workers, dollars on every runaway alert, and when a spending limit you set at Cloudflare is about to stop your Workers. |
+| **Queues** | messages wait in a dead-letter queue, are deleted after every retry failed, or arrive faster than they are handled. |
 | **Errors and limits** | error rates pass 2% or 10%, or triple a Worker's own baseline; invocations hit CPU or memory limits; p99 CPU gets close to the free plan's 10 ms. |
 | **Cron health** | scheduled runs are missed or fail, a cron gets close to its CPU limit, or you are running out of Cron Triggers. |
 | **Bad deploys** | a problem starts right after a deploy, or a gradual rollout is left split for days. The timeline marks the deploy, and also shows audit log changes and Cloudflare's own notifications. |
@@ -80,9 +82,9 @@ It runs as **one Worker in your own Cloudflare account**. Every hour it reads yo
 | **Pages** | a Pages deploy fails, or a project's `pages.dev` address skips the WAF of its custom domain. |
 | **Security** | a member or API token is added, a certificate is about to expire or stuck, or a DNS record points at a deleted Pages project anyone could claim. |
 | **Deprecations** | a Worker still uses Service Worker syntax, an old compatibility date, the legacy usage model, Workers Sites or redundant flags. |
-| **Exposure** | preview URLs are public, a forgotten `workers.dev` hostname still answers, or (optional) a URL is not behind Cloudflare Access. |
+| **Exposure** | preview URLs are public, on `workers.dev` or on your own domain, a forgotten `workers.dev` hostname still answers, or (optional) a URL is not behind Cloudflare Access. |
 | **Zombies and orphans** | Workers with no traffic or never deployed; KV, D1, R2 and Queues bound to nothing or bound but never used, with when each was last used; routes and service bindings that point at deleted Workers. Each one comes with the exact command or dashboard step to remove it. |
-| **Log costs** | a busy Worker logs every request at 100% sampling (logs are billed per GB from 1 December 2026), the Free plan's 0.5 GB a day will run out, Logpush is still on, or a D1 query reads millions of rows to return a few. |
+| **Log costs** | a busy Worker logs every request at 100% sampling (logs are billed per GB since 1 December 2026), the Free plan's 0.5 GB a day will run out, Logpush is still on, or a D1 query reads millions of rows to return a few or lacks an index Cloudflare suggests. |
 | **Packages** (opt-in) | a Worker's direct npm dependency is behind the latest release or has a known vulnerability (optional OSV.dev check), read from its npm, pnpm, Yarn or Bun lockfile on GitHub. |
 | **Ambersight itself** | its API token is about to expire, or scans keep failing. |
 
@@ -178,7 +180,7 @@ The form opens with the token set to **All accounts** and **All zones**. If you 
 | Account | Cloudflare Pages | Read | Pages checks (failed deploys, `pages.dev` exposure, dangling DNS to Pages) |
 | Zone | SSL and Certificates, DNS | Read | Certificate and dangling-DNS checks |
 | Account | Notifications | Read | Optional: Cloudflare's own notifications on the timeline. Not in the pre-filled link (it has no short key); add it by hand. |
-| Account | Billing | Read | Detecting Free or Paid automatically. Without it, Ambersight uses `PLAN` from `wrangler.jsonc`; you can also set the plan in **Settings › General**. |
+| Account | Billing | Read | Detecting Free or Paid automatically, and the spending limits set at Cloudflare. Without it, Ambersight uses `PLAN` from `wrangler.jsonc`; you can also set the plan in **Settings › General**. |
 | Account | Access: Apps and Policies | Read | Optional: lets Ambersight see which Workers and previews are behind Cloudflare Access. Without it, a preview you protected is still reported as public. Not in the pre-filled link; add it by hand if you use Access. |
 | Account | Workers CI | Read | Optional: lets **Settings › npm Packages** suggest the repository and folder Cloudflare builds each Worker from, instead of guessing from its name. Not in the pre-filled link; add it by hand if you use the Packages check. |
 | User | API Tokens | Read | Letting the setup wizard and the daily check read the token's own permissions |
@@ -453,7 +455,7 @@ No. It is an independent open-source project built on Cloudflare's public APIs. 
 
 ## Documentation
 
-- [Checks](docs/checks.md): all 95 checks, with thresholds, IDs and fixes
+- [Checks](docs/checks.md): all 104 checks, with thresholds, IDs and fixes
 - [How it works](docs/how-it-works.md): what one scan does, what it stores and how it stays inside the free plan
 - [Alerts](docs/alerts.md): channels, defaults, the digest and message formats
 - [Ask an AI assistant](docs/mcp.md): connect Claude Code, Cursor and others over MCP

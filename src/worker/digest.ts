@@ -7,9 +7,10 @@ import { groupsFor, inScope, type Config } from '../shared/config';
 import { CHECK_TITLES, checkOf, quoted, SAFE_NAME } from '../shared/findings';
 import { FREE_DAILY, type QuotaMetric, type StorageKind } from '../shared/limits';
 import type { Finding } from '../shared/types';
-import { estimate } from './cost';
+import { estimate, monthUsage, perBilledPeriod } from './cost';
 import { isoHour, planFrom, setSettings, utcMidnight } from './db';
 import type { Env } from './env';
+import { dayOf } from './history';
 import { esc, findingHtml, findingText, FONT, n, type Row } from './notify';
 import { activeAccounts } from './scheduler';
 
@@ -44,21 +45,22 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
   const db = env.DB;
   const since = new Date(now.getTime() - days * DAY);
   const before = new Date(since.getTime() - days * DAY);
+  // Hourly rows end at retentionDays; the daily totals go on. Traffic is read by the hour as far back
+  // as that covers a whole period, else from the first whole day still kept, and by the day before that.
+  const edge = new Date(now.getTime() - config.retentionDays * DAY);
+  const kept = new Date(utcMidnight(edge).getTime() + DAY);
+  const hourlyFrom = edge <= before ? before : edge <= since && since < kept ? since : kept;
   const monthStart = isoHour(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)));
   const sevs = (['critical', 'warning', 'info'] as const).filter((s) => config.alerts[s].digest);
   const accounts = (await activeAccounts(env, now)).filter((a) => !only || only.includes(a.id));
   // Installs from before multi-account support may have findings under "" until the first scan.
   const ids = JSON.stringify(accounts.length ? accounts.map((a) => a.id) : ['']);
-  const [findings, totals, events, deploys, workers, quota, movers, month, storage, alerts, hk, gaps] = await db.batch([
+  const [findings, events, deploys, workers, quota, traffic, month, storage, alerts, hk, gaps, firstDays] = await db.batch([
     db.prepare(
       `SELECT id, account, script, severity, module, code, message, action, evidence FROM findings
        WHERE status = 'open' AND account IN (SELECT value FROM json_each(?1)) AND severity IN (SELECT value FROM json_each(?2))
        ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, first_seen DESC LIMIT 500`,
     ).bind(ids, JSON.stringify(sevs)),
-    db.prepare(
-      `SELECT account, COALESCE(SUM(requests),0) AS requests, COALESCE(SUM(errors),0) AS errors FROM metrics_hourly
-       WHERE hour >= ?2 AND account IN (SELECT value FROM json_each(?1)) GROUP BY account`,
-    ).bind(ids, isoHour(since)),
     db.prepare(`SELECT account, kind, script FROM fleet_events WHERE at >= ?2 AND kind IN ('added','removed') AND account IN (SELECT value FROM json_each(?1)) ORDER BY at`).bind(ids, since.toISOString()),
     db.prepare(`SELECT account, script, created_on, author FROM deployments WHERE created_on >= ?2 AND account IN (SELECT value FROM json_each(?1)) ORDER BY created_on DESC LIMIT 200`).bind(ids, since.toISOString()),
     db.prepare(`SELECT account, name, tags FROM workers WHERE account IN (SELECT value FROM json_each(?1))`).bind(ids),
@@ -66,13 +68,23 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
       `SELECT account, metric, substr(hour, 1, 10) AS day, SUM(value) AS v FROM quota_hourly
        WHERE hour >= ?2 AND account IN (SELECT value FROM json_each(?1)) GROUP BY account, metric, day`,
     ).bind(ids, isoHour(utcMidnight(since))),
+    // Requests and errors per Worker, for the totals and the movers. A later day without any hourly
+    // row is read from the daily totals too: retentionDays may have been raised since it was pruned.
     db.prepare(
-      `SELECT account, script, SUM(CASE WHEN hour >= ?2 THEN requests ELSE 0 END) AS now, SUM(CASE WHEN hour < ?2 THEN requests ELSE 0 END) AS before
-       FROM metrics_hourly WHERE hour >= ?3 AND account IN (SELECT value FROM json_each(?1)) GROUP BY account, script`,
-    ).bind(ids, isoHour(since), isoHour(before)),
+      `SELECT account, script, SUM(cur) AS now, SUM(err) AS errors, SUM(prev) AS before FROM (
+         SELECT account, script, CASE WHEN hour >= ?2 THEN requests ELSE 0 END AS cur, CASE WHEN hour >= ?2 THEN errors ELSE 0 END AS err,
+           CASE WHEN hour < ?2 THEN requests ELSE 0 END AS prev
+         FROM metrics_hourly WHERE hour >= ?3 AND account IN (SELECT value FROM json_each(?1))
+         UNION ALL
+         SELECT account, script, CASE WHEN day >= ?4 THEN requests ELSE 0 END, CASE WHEN day >= ?4 THEN errors ELSE 0 END,
+           CASE WHEN day < ?4 THEN requests ELSE 0 END
+         FROM metrics_daily d WHERE day >= ?5 AND account IN (SELECT value FROM json_each(?1)) AND (day < ?6 OR NOT EXISTS (
+           SELECT 1 FROM metrics_hourly h WHERE h.account = d.account AND h.hour >= d.day || 'T00' AND h.hour <= d.day || 'T24'))
+       ) GROUP BY account, script`,
+    ).bind(ids, isoHour(since), isoHour(hourlyFrom), dayOf(since), dayOf(before), dayOf(hourlyFrom)),
     db.prepare(
       `SELECT account, metric, SUM(value) AS v, MIN(hour) AS first FROM quota_hourly
-       WHERE hour >= ?2 AND account IN (SELECT value FROM json_each(?1)) GROUP BY account, metric`,
+       WHERE hour >= ?2 AND account IN (SELECT value FROM json_each(?1)) GROUP BY account, metric, ${perBilledPeriod('substr(hour, 1, 10)')}`,
     ).bind(ids, monthStart),
     db.prepare(`SELECT account, kind, SUM(bytes) AS bytes FROM storage_sizes WHERE account IN (SELECT value FROM json_each(?1)) GROUP BY account, kind`).bind(ids),
     db.prepare(`SELECT account, COUNT(*) AS n FROM cf_alerts WHERE sent >= ?2 AND account IN (SELECT value FROM json_each(?1)) GROUP BY account`).bind(ids, since.toISOString()),
@@ -81,6 +93,7 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
        WHERE severity = 'info' AND account IN (SELECT value FROM json_each(?1)) GROUP BY account`,
     ).bind(ids, since.toISOString()),
     db.prepare(`SELECT account FROM account_state WHERE key = 'do_usage_missing' AND value = '1' AND account IN (SELECT value FROM json_each(?1))`).bind(ids),
+    db.prepare(`SELECT account, MIN(day) AS first FROM metrics_daily WHERE account IN (SELECT value FROM json_each(?1)) GROUP BY account`).bind(ids),
   ]);
   const by = <T extends { account: string }>(rows: unknown[]) => {
     const m = new Map<string, T[]>();
@@ -88,16 +101,16 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
     return m;
   };
   const F = by<Row & { account: string }>(findings.results);
-  const T = new Map((totals.results as { account: string; requests: number; errors: number }[]).map((r) => [r.account, r]));
   const E = by<{ account: string; kind: string; script: string }>(events.results);
   const D = by<{ account: string; script: string; created_on: string; author: string | null }>(deploys.results);
   const W = by<{ account: string; name: string; tags: string | null }>(workers.results);
   const Q = by<{ account: string; metric: QuotaMetric; day: string; v: number }>(quota.results);
-  const M = by<{ account: string; script: string; now: number; before: number }>(movers.results);
+  const T = by<{ account: string; script: string; now: number; errors: number; before: number }>(traffic.results);
   const MT = by<{ account: string; metric: QuotaMetric; v: number; first: string }>(month.results);
   const S = by<{ account: string; kind: StorageKind; bytes: number }>(storage.results);
   const A = new Map((alerts.results as { account: string; n: number }[]).map((r) => [r.account, r.n]));
   const HK = new Map((hk.results as { account: string; open: number | null; resolved: number | null }[]).map((r) => [r.account, { open: r.open ?? 0, resolved: r.resolved ?? 0 }]));
+  const FD = new Map((firstDays.results as { account: string; first: string }[]).map((r) => [r.account, r.first]));
   const list = accounts.length ? accounts : [{ id: '', name: null, detected_plan: null }];
   return list.map((a) => {
     const plan = planFrom(config, a.detected_plan, env.PLAN, a.id);
@@ -108,7 +121,10 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
     const headroom = plan === 'free'
       ? FREE_DAILY.filter((q) => peaks.has(q.metric)).map((q) => ({ label: q.label, peak: peaks.get(q.metric)! / q.limit })).filter((h) => h.peak >= 0.2).sort((x, y) => y.peak - x.peak)
       : [];
-    const moved = (M.get(a.id) ?? [])
+    // An earlier period that the history covers only in part would make steady traffic look like a rise.
+    const first = FD.get(a.id);
+    const byWorker = T.get(a.id) ?? [];
+    const moved = (first && first > dayOf(before) ? [] : byWorker)
       .filter((m) => visible(m.script) && Math.max(m.now, m.before) >= 1_000 && m.before > 0)
       .map((m) => ({ name: m.script, now: m.now, before: m.before }))
       .filter((m) => m.now >= m.before * 2 || m.now <= m.before / 2)
@@ -117,7 +133,7 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
     let cost: AccountDigest['cost'] = null;
     if (plan === 'paid' && config.modules.cost) {
       const mt = MT.get(a.id) ?? [];
-      const e = estimate(now, Object.fromEntries(mt.map((r) => [r.metric, r.v])), Object.fromEntries((S.get(a.id) ?? []).map((r) => [r.kind, r.bytes])), [], mt.reduce<string | null>((m, r) => (!m || r.first < m ? r.first : m), null));
+      const e = estimate(now, monthUsage(mt), Object.fromEntries((S.get(a.id) ?? []).map((r) => [r.kind, r.bytes])), [], mt.reduce<string | null>((m, r) => (!m || r.first < m ? r.first : m), null));
       cost = { monthToDate: e.monthToDate, forecast: e.forecast, ...((gaps.results as { account: string }[]).some((r) => r.account === a.id) ? { doDurationMissing: true } : {}) };
     }
     const ev = E.get(a.id) ?? [];
@@ -126,8 +142,8 @@ export async function digestData(env: Env, now: Date, config: Config, days: numb
       label: config.accounts[a.id]?.label ?? a.name ?? a.id,
       plan,
       rows: (F.get(a.id) ?? []).filter((r) => visible(r.script)),
-      requests: T.get(a.id)?.requests ?? 0,
-      errors: T.get(a.id)?.errors ?? 0,
+      requests: byWorker.reduce((sum, r) => sum + r.now, 0),
+      errors: byWorker.reduce((sum, r) => sum + r.errors, 0),
       added: ev.filter((e) => e.kind === 'added').map((e) => e.script),
       removed: ev.filter((e) => e.kind === 'removed').map((e) => e.script),
       deploys: (D.get(a.id) ?? []).filter((d) => visible(d.script)),

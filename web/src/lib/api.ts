@@ -32,6 +32,19 @@ let sessionEnded: (() => void) | null = null;
 /** Called from any request that finds the session gone, whichever page sent it. */
 export const onSessionEnded = (fn: () => void) => { sessionEnded = fn; };
 
+/** When the server gave each answer: for one from an offline copy, when the copy was made. */
+const answered = new WeakMap<object, number>();
+/** When an answer was given, in ms. It stays with the answer, also when a page shows it again later. */
+export const answeredAt = (answer: object): number => answered.get(answer) ?? 0;
+
+let answerFrom: ((storedAt: string | null) => void) | null = null;
+/**
+ * Called for every answer that says something about the fleet: null when it is live, or when the copy
+ * was made if the service worker answered from this browser because the server could not be reached.
+ * The browser can still call itself online then.
+ */
+export const onAnswerFrom = (fn: (storedAt: string | null) => void) => { answerFrom = fn; };
+
 /** How long a sign-out may take before the browser reports it as not confirmed. */
 const LOGOUT_TIMEOUT_MS = 10_000;
 
@@ -126,6 +139,9 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(init?.method ? 'You are offline. Try again when you are connected.' : 'You are offline, and this browser has no recent copy of this page.', 0);
   });
   const body = await res.json().catch(() => ({}));
+  const copy = res.headers.get('X-Ambersight-Offline') === '1';
+  const storedAt = Number(res.headers.get('X-Ambersight-Stored-At'));
+  if (startedIn === signIns && path.startsWith('/api/')) answerFrom?.(copy ? new Date(storedAt || Date.now()).toISOString() : null);
   if (!res.ok) {
     const { error, code } = body as { error?: string; code?: string };
     if (startedIn !== signIns) {
@@ -136,6 +152,7 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
     if (res.status === 401 && code === NOT_SIGNED_IN) sessionEnded?.();
     throw new ApiError(error ?? res.statusText, res.status, code);
   }
+  if (typeof body === 'object' && body !== null) answered.set(body, copy && storedAt ? storedAt : Date.now());
   return body as T;
 }
 
@@ -296,12 +313,13 @@ export const api = {
    * Recording who made changes is sent only when the person changed it in this save, so a page opened
    * earlier cannot put back an old value. `erase`: they agreed that turning it off erases the stored
    * names. `resume`: they turned it on. The answer holds the value in force.
+   * `base` is the config the page started from: the server refuses the save if it changed since.
    */
-  saveConfig: (config: Config, recording: 'keep' | 'erase' | 'resume' = 'keep') => {
+  saveConfig: (config: Config, recording: 'keep' | 'erase' | 'resume' = 'keep', base?: Config) => {
     const { recordAttribution, ...rest } = config;
     const body = recording === 'keep' ? rest
       : { ...rest, recordAttribution, ...(recording === 'erase' ? { confirmErase: true } : { confirmRecord: true }) };
-    return call<Config & { attributionErasure?: 'done' | 'running' }>('/api/config', { method: 'PUT', body: JSON.stringify(body) });
+    return call<Config & { attributionErasure?: 'done' | 'running' }>('/api/config', { method: 'PUT', body: JSON.stringify({ ...body, base }) });
   },
   testNotify: (channel: 'email' | 'webhook') => call<{ ok: true }>('/api/notify/test', { method: 'POST', body: JSON.stringify({ channel }) }),
   /** Signs out every session, including this one. */
@@ -382,5 +400,6 @@ export const bytes = (n: number) => {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
   while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
-  return `${n >= 100 || i === 0 ? Math.round(n) : n.toPrecision(2)} ${units[i]}`;
+  // Not toPrecision above 10: it writes 99.6 as "1.0e+2".
+  return `${n >= 9.95 || i === 0 ? Math.round(n) : n.toPrecision(2)} ${units[i]}`;
 };

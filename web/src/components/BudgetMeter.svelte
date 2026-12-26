@@ -9,8 +9,9 @@
   const share = $derived(Math.min(1, budget.share));
   // Straight-line pace: share used so far divided by the share of the UTC day that has passed.
   // Too early in the day the extrapolation is noise, so it is only shown after 02:00 UTC.
-  const dayDone = (Date.now() % 86_400_000) / 86_400_000;
-  const paceKnown = dayDone >= 1 / 12;
+  // Taken anew with every answer: in a tab left open, the hour it was opened at would make any later number look too high.
+  const dayDone = $derived((void budget, (Date.now() % 86_400_000) / 86_400_000));
+  const paceKnown = $derived(dayDone >= 1 / 12);
   const pace = $derived(paceKnown ? budget.share / dayDone : budget.share);
   // Thresholds come from the server config (thresholds.budgetWarn / budgetCritical).
   const warn = $derived(budget.warnAt ?? 0.7);

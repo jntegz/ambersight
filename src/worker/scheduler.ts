@@ -168,10 +168,15 @@ export async function scheduledRun(env: Env, now = new Date()): Promise<{ accoun
   const due = await dueAccounts({ ...env, DB: db }, now);
   let outcome: { account: string; result: ScanResult | { error: string } } | { queued: string[] } | null = null;
   if (due.length && env.SCAN_QUEUE) {
-    // Marked as attempted now, so the next tick does not queue them again while they wait.
-    await env.DB.batch(due.map((a) => setAccountState(env.DB, a.id, { last_attempt_at: now.toISOString() })));
-    await env.SCAN_QUEUE.sendBatch(due.map((a) => ({ body: { kind: 'scan', account: a.id } satisfies ScanMessage })));
-    outcome = { queued: due.map((a) => a.id) };
+    try {
+      await env.SCAN_QUEUE.sendBatch(due.map((a) => ({ body: { kind: 'scan', account: a.id } satisfies ScanMessage })));
+      outcome = { queued: due.map((a) => a.id) };
+      // Marked as attempted once queued, so the next tick does not queue them again while they wait.
+      // After a failed send they stay due, and the next tick tries again.
+      await env.DB.batch(due.map((a) => setAccountState(env.DB, a.id, { last_attempt_at: now.toISOString() })));
+    } catch (e) {
+      console.error(e);
+    }
   } else if (due.length) {
     const account = due[0].id;
     await setAccountState(db, account, { last_attempt_at: now.toISOString() }).run();

@@ -1,26 +1,43 @@
 // Estimated Workers Paid bill: month to date, a month-end forecast, and the Workers that cost most.
 // List prices from shared/limits.ts. An estimate only: billing cycles may not start on the 1st.
-// Not counted: R2 operations, logs, the request units of key-value backed Durable Objects, and
-// products outside Workers. Durable Object duration and rows count when the account returns them.
+// Not counted: R2 operations, logs, Workflows storage, the request units of key-value backed Durable
+// Objects, and products outside Workers. Durable Object duration and rows count when the account returns them.
 // Incoming WebSocket messages count in full although 20 are billed as one request. Storage is
 // billed on the month's average rather than today's size.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { PRICES, unitPrice, type QuotaMetric, type StorageKind } from '../shared/limits';
+import { PRICES, storagePrice, unitPrice, type QuotaMetric, type StorageKind } from '../shared/limits';
 import type { CostEstimate, Finding } from '../shared/types';
 
 const GB = 1e9;
 
-/** USD for one month of usage at list price, after the included amounts and the $5 base. */
-export function monthlyCost(usage: Partial<Record<QuotaMetric, number>>, storage: Partial<Record<StorageKind, number>>): { total: number; items: { label: string; amount: number }[] } {
+const FREE_PER_DAY = new Map(PRICES.items.filter((p) => p.freePerDay).map((p) => [p.metric, p.freePerDay!]));
+
+/**
+ * GROUP BY for a month of usage, after `metric`: one row per metric, but one per day for a metric with
+ * a daily free allocation, which monthUsage() then takes off each day. `day` is SQL for the row's day.
+ */
+export const perBilledPeriod = (day: string) => `CASE WHEN metric IN (${[...FREE_PER_DAY.keys()].map((m) => `'${m}'`).join(', ')}) THEN ${day} END`;
+
+/** What a month's rows, grouped as above, come to per metric: the part that can cost something. */
+export function monthUsage(rows: { metric: QuotaMetric; v: number }[]): Partial<Record<QuotaMetric, number>> {
+  const out: Partial<Record<QuotaMetric, number>> = {};
+  for (const r of rows) out[r.metric] = (out[r.metric] ?? 0) + Math.max(0, r.v - (FREE_PER_DAY.get(r.metric) ?? 0));
+  return out;
+}
+
+/** USD for one month of usage at the list prices of a day, after the included amounts and the $5 base. */
+export function monthlyCost(
+  usage: Partial<Record<QuotaMetric, number>>, storage: Partial<Record<StorageKind, number>>, on = new Date(),
+): { total: number; items: { label: string; amount: number }[] } {
   const items: { label: string; amount: number }[] = [{ label: 'Workers Paid subscription', amount: PRICES.base }];
   for (const p of PRICES.items) {
     const over = Math.max(0, (usage[p.metric] ?? 0) - p.included);
-    if (over > 0) items.push({ label: p.label, amount: over * p.perUnit });
+    if (over > 0) items.push({ label: p.label, amount: (p.step ? Math.ceil(over / p.step) * p.step : over) * p.perUnit });
   }
   for (const [kind, p] of Object.entries(PRICES.storage) as [StorageKind, (typeof PRICES.storage)[StorageKind]][]) {
     const over = Math.max(0, (storage[kind] ?? 0) / GB - p.includedGb);
-    if (over > 0) items.push({ label: p.label, amount: over * p.perGb });
+    if (over > 0) items.push({ label: p.label, amount: over * storagePrice(kind, on) });
   }
   return { total: items.reduce((n, i) => n + i.amount, 0), items };
 }
@@ -30,7 +47,7 @@ export function estimate(
   monthToDate: Partial<Record<QuotaMetric, number>>,
   storage: Partial<Record<StorageKind, number>>,
   workers: { name: string; requests: number; cpuMs: number }[],
-  /** Hours of usage history this month; a scan that started mid-month cannot see the days before. */
+  /** The first hour of usage history this month; a scan that started mid-month cannot see the days before. */
   trackedSince: string | null,
 ): CostEstimate {
   const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
@@ -38,10 +55,10 @@ export function estimate(
   const from = Math.max(start, trackedSince ? new Date(trackedSince).getTime() : start);
   const elapsed = Math.max(1, now.getTime() - from);
   const scale = (end - from) / elapsed;
-  const mtd = monthlyCost(monthToDate, storage);
+  const mtd = monthlyCost(monthToDate, storage, now);
   const projected: Partial<Record<QuotaMetric, number>> = {};
   for (const [m, v] of Object.entries(monthToDate) as [QuotaMetric, number][]) projected[m] = v * scale;
-  const forecast = monthlyCost(projected, storage);
+  const forecast = monthlyCost(projected, storage, now);
   // Per Worker, last 7 days scaled to 30, at list price before included usage.
   const top = workers
     .map((w) => ({ name: w.name, amount: ((w.requests * unitPrice('workers.requests') + w.cpuMs * unitPrice('workers.cpuMs')) * 30) / 7 }))

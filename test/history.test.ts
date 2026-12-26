@@ -82,7 +82,7 @@ describe('combined GraphQL requests', () => {
   it('falls back to one request per dataset when the account rejects the combined one', async () => {
     const f = stub({ hourly: HOURLY, rejectCpuSum: true });
     const e = env();
-    await setAccountState(e.DB, 'acc1', { cpu_sum: 'unsupported' }).run();
+    await setAccountState(e.DB, 'acc1', { cpu_sum: 'unsupported', cpu_sum_checked: NOW.toISOString() }).run();
     // With CPU totals already known to be unsupported, a failing combined query is the combination's fault.
     const base = f.fn;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -254,6 +254,8 @@ describe('the findings inbox', () => {
   });
 
   it('leaves out Workers excluded from scope, also once they are gone from Cloudflare', async () => {
+    // /api/changes looks at most 30 days back from today, so today has to be the fixtures' day.
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
     const e = env();
     await upsertAccount(e.DB, { id: 'acc1', name: 'Test account' }, new Date('2026-11-01T00:00:00Z')).run();
     const at = '2026-11-09T10:00:00.000Z';
@@ -501,6 +503,8 @@ describe('read-only API tokens', () => {
 
 describe('since your last visit', () => {
   it('counts findings opened and resolved after a time', async () => {
+    // /api/changes looks at most 30 days back from today, so today has to be the fixtures' day.
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
     stub();
     const e = env();
     await scan(e, NOW);

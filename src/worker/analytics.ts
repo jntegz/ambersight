@@ -2,11 +2,12 @@
 // rollups (plus today's hours) for long ones. No Cloudflare API call happens on page view.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { resourceLabel } from '../shared/buckets';
 import { groupsFor, inScope, repoFor } from '../shared/config';
 import { checkOf } from '../shared/findings';
 import { FREE_DAILY, PRICES, STORAGE_LIMITS, unitPrice, type QuotaMetric, type StorageKind } from '../shared/limits';
 import type { AnalyticsView, Finding, FindingListItem, MetricPoint, MetricTotals, Range, Severity, WorkerDetail } from '../shared/types';
-import { monthlyCost } from './cost';
+import { monthlyCost, monthUsage, perBilledPeriod } from './cost';
 import { accountStateQuery, configFrom, getSettings, isoHour, planFrom, settingsFrom, type Preloaded } from './db';
 import type { Env } from './env';
 import { pickAccount, toFinding, type FindingRow } from './overview';
@@ -16,7 +17,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const RANGE_MS: Record<Range, number> = { '24h': DAY, '7d': 7 * DAY, '30d': 30 * DAY, '90d': 90 * DAY, '365d': 365 * DAY };
 
-export const parseRange = (v: string | undefined, fallback: Range = '7d'): Range => (v && v in RANGE_MS ? (v as Range) : fallback);
+export const parseRange = (v: string | undefined, fallback: Range = '7d'): Range => (v && Object.hasOwn(RANGE_MS, v) ? (v as Range) : fallback);
 
 const dayOf = (t: number) => new Date(t).toISOString().slice(0, 10);
 
@@ -155,10 +156,10 @@ export async function buildAnalytics(env: Env, requested: string | undefined, ra
     ).bind(A, dayOf(dayStart), rolled, isoHour(new Date(hourlyQuotaFrom))),
     plan === 'paid'
       ? db.prepare(
-        `SELECT metric, substr(day, 1, 7) AS month, SUM(value) AS value, MIN(day) AS first FROM (
+        `SELECT metric, substr(day, 1, 7) AS month, SUM(value) AS v, MIN(day) AS first FROM (
            SELECT metric, day, value FROM quota_daily WHERE account = ?1 AND day >= ?2 AND (?3 IS NOT NULL AND day <= ?3)
            UNION ALL SELECT metric, substr(hour, 1, 10), value FROM quota_hourly WHERE account = ?1 AND hour >= ?4
-         ) GROUP BY metric, month`,
+         ) GROUP BY metric, month, ${perBilledPeriod('day')}`,
       ).bind(A, yearAgo, rolled, isoHour(new Date(Math.max(Date.parse(`${yearAgo}T00:00:00Z`), rolled ? Date.parse(`${rolled}T00:00:00Z`) + DAY : 0))))
       : db.prepare('SELECT 1 WHERE 0'),
     db.prepare('SELECT kind, id, day, bytes FROM storage_daily WHERE account = ?1 AND day >= ?2 ORDER BY day').bind(A, dayOf(Math.min(dayStart, now.getTime() - 90 * DAY))),
@@ -188,13 +189,13 @@ export async function buildAnalytics(env: Env, requested: string | undefined, ra
     m.set(range === '24h' ? r.t : r.t.slice(0, 10), r.n);
     spark.set(r.script, m);
   }
+  const nowBy = new Map((perWorker.results as (Agg & { k: string })[]).map((r) => [r.k, r]));
   const workers = (perWorker.results as (Agg & { k: string })[])
     .map((r) => ({ name: r.k, groups: groupsFor(config, r.k, tags.get(r.k) ?? []) }))
     .filter((x) => inScope(config, x.name, x.groups))
     .map((x) => {
-      const r = (perWorker.results as (Agg & { k: string })[]).find((y) => y.k === x.name);
       const s = spark.get(x.name);
-      return { ...x, totals: toTotals(r), previous: toTotals(prevBy.get(x.name)), spark: sparkBuckets.map((b) => s?.get(b) ?? 0) };
+      return { ...x, totals: toTotals(nowBy.get(x.name)), previous: toTotals(prevBy.get(x.name)), spark: sparkBuckets.map((b) => s?.get(b) ?? 0) };
     })
     .sort((a, b) => b.totals.requests - a.totals.requests);
 
@@ -213,7 +214,7 @@ export async function buildAnalytics(env: Env, requested: string | undefined, ra
     .sort((a, b) => (a.metric === 'workers.requests' ? -1 : b.metric === 'workers.requests' ? 1 : a.label.localeCompare(b.label)));
 
   // Storage growth and the date each cap is reached at the current pace.
-  const names = new Map((namesR.results as { kind: string; id: string; name: string | null }[]).map((r) => [`${r.kind}|${r.id}`, r.name ?? r.id]));
+  const names = new Map((namesR.results as { kind: string; id: string; name: string | null }[]).map((r) => [`${r.kind}|${r.id}`, resourceLabel(r)]));
   const caps = STORAGE_LIMITS[plan];
   const byRes = new Map<string, { kind: StorageKind; id: string; days: { day: string; bytes: number }[] }>();
   for (const r of storageR.results as { kind: StorageKind; id: string; day: string; bytes: number }[]) {
@@ -242,18 +243,23 @@ export async function buildAnalytics(env: Env, requested: string | undefined, ra
     const priced = new Set(PRICES.items.map((p) => p.metric as QuotaMetric));
     const perDay = new Map<string, number>();
     for (const r of quotaRows) if (priced.has(r.metric)) perDay.set(r.day, (perDay.get(r.day) ?? 0) + r.value * unitPrice(r.metric));
-    const monthRows = monthsR.results as { metric: QuotaMetric; month: string; value: number; first: string }[];
-    const months = [...new Set(monthRows.map((r) => r.month))].sort().map((month) => {
-      const usage = Object.fromEntries(monthRows.filter((r) => r.month === month).map((r) => [r.metric, r.value]));
-      const first = monthRows.filter((r) => r.month === month).reduce((m, r) => (r.first < m ? r.first : m), '9999');
+    const byMonth = new Map<string, { metric: QuotaMetric; v: number; first: string }[]>();
+    for (const r of monthsR.results as { metric: QuotaMetric; month: string; v: number; first: string }[]) byMonth.set(r.month, [...(byMonth.get(r.month) ?? []), r]);
+    const months = [...byMonth].sort(([a], [b]) => a.localeCompare(b)).map(([month, rows]) => {
+      const usage = monthUsage(rows);
+      const first = rows.reduce((m, r) => (r.first < m ? r.first : m), '9999');
+      // At the prices of its last day, or of today.
+      const [y, mo] = month.split('-').map(Number);
+      const on = new Date(Math.min(now.getTime(), Date.UTC(y, mo, 1) - 1));
       const storageNow = Object.fromEntries([...byRes.values()].reduce((acc, s) => {
         const d = s.days.filter((x) => x.day.startsWith(month)).at(-1);
         if (d) acc.set(s.kind, (acc.get(s.kind) ?? 0) + d.bytes);
         return acc;
       }, new Map<StorageKind, number>()));
-      return { month, amount: round2(monthlyCost(usage, storageNow).total), partial: first > `${month}-01` || month === dayOf(now.getTime()).slice(0, 7) };
+      return { month, amount: round2(monthlyCost(usage, storageNow, on).total), partial: first > `${month}-01` || month === dayOf(now.getTime()).slice(0, 7) };
     });
-    const span = (w.end - w.start) / DAY;
+    // Scaled from the part of the range there is history for, not from all of it.
+    const span = (Math.min(w.end, now.getTime()) - Math.max(w.start, historyStart ? Date.parse(`${historyStart}T00:00:00Z`) : w.start)) / DAY;
     cost = {
       days: days.map((d) => ({ day: d, amount: round2(perDay.get(d) ?? 0) })),
       months,
@@ -410,7 +416,7 @@ export async function buildWorkerDetail(env: Env, requested: string | undefined,
 
   type WRow = { name: string; handlers: string | null; tags: string | null; deployed_on: string | null; modified_on: string | null; created_on: string | null;
     compatibility_date: string | null; usage_model: string | null; workers_dev: number | null; previews_enabled: number | null; logs_enabled: number | null;
-    bindings: string | null; detail_checked_at: string | null; packages_checked_at: string | null; packages_error: string | null };
+    bindings: string | null; packages_checked_at: string | null; packages_error: string | null };
   const wr = (workerR.results as WRow[])[0];
   const bool = (v: number | null | undefined) => (v == null ? null : v === 1);
   const subdomain = state.workers_subdomain;
@@ -497,7 +503,7 @@ export async function buildWorkerDetail(env: Env, requested: string | undefined,
     logsEnabled: bool(wr?.logs_enabled),
     // A route and a custom domain can have the same name.
     entryPoints: [...new Set([...(entriesR.results as { name: string }[]).map((e) => e.name), ...(wr?.workers_dev && subdomain ? [`${name}.${subdomain}.workers.dev`] : [])])],
-    bindings: wr?.detail_checked_at && wr.bindings ? JSON.parse(wr.bindings) : null,
+    bindings: wr?.bindings ? JSON.parse(wr.bindings) : null,
     crons: (schedR.results as { crons: string }[])[0] ? JSON.parse((schedR.results as { crons: string }[])[0].crons) : [],
     series: fill(w.buckets, series.results as Agg[]),
     totals: total,

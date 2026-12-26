@@ -465,6 +465,23 @@ describe('the application shell', () => {
     expect(cachedAssets(caches)).toEqual([]);
   });
 
+  // As vite.config.ts writes the pages that load on demand into index.html.
+  const LAZY_SHELL_HTML = FULL_SHELL_HTML.replace('<div', '<link rel="prefetch" as="script" href="/assets/Analytics-abc.js"><link rel="prefetch" as="style" href="/assets/Analytics-abc.css"><div');
+
+  it('install keeps the pages that load on demand too', async () => {
+    const caches = new FakeCaches();
+    await boot(caches, site(LAZY_SHELL_HTML)).install();
+    expect(cachedAssets(caches)).toEqual(['/assets/Analytics-abc.css', '/assets/Analytics-abc.js', '/assets/index-abc.css', '/assets/index-abc.js']);
+    expect(await (await boot(caches, offline).get('/assets/Analytics-abc.js'))!.text()).toBe('file /assets/Analytics-abc.js');
+  });
+
+  it('a new deploy brings its own on-demand pages, before anybody opens them', async () => {
+    const caches = new FakeCaches();
+    await boot(caches, site(LAZY_SHELL_HTML)).install();
+    await boot(caches, site(LAZY_SHELL_HTML.replaceAll('abc', 'new'))).get('/', 'navigate');
+    expect(cachedAssets(caches)).toEqual(['/assets/Analytics-new.css', '/assets/Analytics-new.js']);
+  });
+
   it('activation removes the caches of older versions, with their API copies', async () => {
     const caches = new FakeCaches();
     (await caches.open('ambersight-v2')).entries.set(`${ORIGIN}/api/timeline`, new Response('[]'));

@@ -88,7 +88,7 @@ describe('writes only what changed', () => {
     expect(draft.results.every((r) => r.status === 'resolved')).toBe(true);
   });
 
-  it('re-reads metrics from the last stored hour, not the hour before', async () => {
+  it('re-reads metrics from one hour before the last stored one, and no further', async () => {
     const calls: string[] = [];
     const base = fakeFetch({ hourly: [{ scriptName: 'api', datetimeHour: '2026-11-09T11:00:00Z', requests: 10, errors: 0 }] });
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -102,7 +102,7 @@ describe('writes only what changed', () => {
     const e = await setup();
     await runScan(e, NOW, { account: 'acc1' });
     await runScan(e, new Date(NOW.getTime() + H), { account: 'acc1' });
-    expect(calls[1]).toBe('2026-11-09T11:00:00.000Z');
+    expect(calls[1]).toBe('2026-11-09T10:00:00.000Z');
   });
 });
 

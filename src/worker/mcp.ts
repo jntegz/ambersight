@@ -5,6 +5,7 @@
 // Written out rather than taken from the SDK: it is four methods, and Ambersight has one dependency.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { readBody } from './body';
 import { checkArguments, describe, toolByName, TOOLS } from './mcpTools';
 import { VERSION } from './version';
 
@@ -12,7 +13,6 @@ import { VERSION } from './version';
 export const MODERN = '2026-07-28';
 export const LEGACY = ['2025-11-25', '2025-06-18'];
 const SUPPORTED = [MODERN, ...LEGACY];
-export const MAX_BODY = 64 * 1024;
 /** How long a client may keep the tool list: it changes only with a new version of Ambersight. */
 const LIST_TTL_MS = 3_600_000;
 
@@ -44,25 +44,6 @@ function decodeHeader(v: string | null): string | null {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(Uint8Array.from(atob(wrapped[1]), (c) => c.charCodeAt(0)));
   } catch {
     return null;
-  }
-}
-
-/** The body as text, or null when it is longer than allowed, whatever its length header says. */
-async function readBody(req: Request): Promise<string | null> {
-  if (Number(req.headers.get('Content-Length') ?? 0) > MAX_BODY) return null;
-  const reader = req.body?.getReader();
-  if (!reader) return '';
-  const decoder = new TextDecoder();
-  let text = '';
-  for (let size = 0; ;) {
-    const { done, value } = await reader.read();
-    if (done) return text + decoder.decode();
-    size += value.byteLength;
-    if (size > MAX_BODY) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    text += decoder.decode(value, { stream: true });
   }
 }
 

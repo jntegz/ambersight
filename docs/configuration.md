@@ -84,6 +84,14 @@ npx wrangler d1 create ambersight --location=weur --binding=DB
 
 A location is a hint: Cloudflare takes the nearest region it can. To keep the data in the European Union instead, use `--jurisdiction=eu` in place of `--location` (in the dashboard, **Data location › Specify jurisdiction**). That is a rule and not a hint, it can only be set when the database is created, and a location given with it is ignored.
 
+**If you are far from the database** and cannot move it, you can move the Worker instead. A page makes one to three trips to D1. With `placement` they start next to the database, and only one trip goes to you:
+
+```jsonc
+"placement": { "region": "aws:eu-central-1" }
+```
+
+Put a cloud region close to the database's, as `aws:`, `gcp:` or `azure:` and its name ([list](https://developers.cloudflare.com/workers/configuration/placement/#list-supported-regions)): for `WEUR` for example `aws:eu-central-1`, for `ENAM` `aws:us-east-1`. It costs nothing. Compare **Network › Timing** before and after, and take it out again if pages do not get faster. Scans are not affected: Cloudflare does not place Cron Triggers.
+
 **To move an install that already has data**, create a second database under another name, copy the data with `npx wrangler d1 export` and `npx wrangler d1 execute --file`, and point `database_id` at the new one. Leave the rows of `view_cache` out of the copy: they can be longer than one SQL statement may be, and Ambersight builds them again. The export blocks the database while it runs, and what is written to the old one afterwards is not in the new one. The file holds your sessions and passphrase hash, so delete it when you are done. The copy counts as rows written, indexes included: about 100,000 for a 10 MB database, which is the Free plan's allowance for a whole day.
 
 ## Settings
@@ -156,8 +164,8 @@ One install can watch every account its token can see. Choose them in the setup 
 | `compatAgeMonths` | `12` | 1 to 36 | Age of the compatibility date |
 | `zombieDays` | `30` | 7 to 365 | Days without traffic before a Worker counts as a zombie |
 | `deployWindowMinutes` | `60` | 5 to 1440 | How long after a deploy a new problem is blamed on it |
-| `newWorkerHourlyRequests` | `50000` | 1,000 to 100,000,000 | Requests in one hour that count as a burst for a Worker with under 72 hours of history |
-| `newResourceHourlyOps` | `100000` | 1,000 to 100,000,000 | Storage or Durable Object operations in one hour that count as a burst for a new resource |
+| `newWorkerHourlyRequests` | `50000` | 1,000 to 100,000,000 | Requests in one hour that count as a burst for a Worker with under 72 hours of history, or hardly any traffic this week before it |
+| `newResourceHourlyOps` | `100000` | 1,000 to 100,000,000 | Storage or Durable Object operations in one hour that count as a burst for a resource that is new, or was hardly used this week before it |
 | `rolloutMaxHours` | `24` | 1 to 720 | How long a gradual rollout may split traffic before it is reported as stuck |
 
 ### Groups & scope

@@ -1,6 +1,7 @@
 <!-- Resources: every KV namespace, D1 database, R2 bucket and queue, who binds it, size and last use. -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
+  import { jurisdictionLabel } from '../../../src/shared/buckets';
   import { fmtBytes } from '../../../src/shared/limits';
   import type { ResourcesView } from '../../../src/shared/types';
   import Icon from '../components/Icon.svelte';
@@ -61,6 +62,7 @@
   const summary = $derived(
     [`${view?.resources.length ?? 0} total`, ...(['unbound', 'idle', 'outside'] as const).filter((s) => counts[s]).map((s) => `${counts[s]} ${COUNT_LABEL[s]}`)].join(' · '),
   );
+  const unread = $derived(view?.unreadWorkers ?? []);
   const sizeText = (r: ResourcesView['resources'][number]) =>
     [r.bytes == null ? '–' : fmtBytes(r.bytes), r.objects ? `${r.objects.toLocaleString('en-US')} ${r.kind === 'kv' ? 'keys' : 'objects'}` : ''].filter(Boolean).join(' · ');
 </script>
@@ -86,7 +88,9 @@
     <label class="flag-toggle"><input type="checkbox" bind:checked={onlyLeftovers} /><span>Only possible leftovers</span></label>
     <span class="muted hint">{summary}</span>
   </div>
-  {#if !view.ready}
+  {#if unread.length}
+    <p class="muted hint">Cloudflare did not give the bindings of {unread.slice(0, 5).join(', ')}{unread.length > 5 ? ` and ${unread.length - 5} more` : ''}, so a resource may show as not bound when it is. Ambersight tries again about once an hour. The reason is in the last scan's warnings, in Settings under Self-cost.</p>
+  {:else if !view.ready}
     <p class="muted hint">Some Workers' bindings are not read yet, so a resource may show as not bound when it is. This clears within a few scans.</p>
   {:else if view.resources.some((r) => r.activity === 'unknown')}
     <p class="muted hint">"Not known yet" means Ambersight has not read that kind's operations for a full {view.windowDays} days without a gap (or the usage checks are off), so it does not say "idle" or "none" yet.</p>
@@ -99,7 +103,7 @@
       <tbody>
         {#each rows as r (r.kind + r.id)}
           <tr>
-            <td><span class="kind">{KIND[r.kind]}</span> <span class="mono">{r.name}</span>{#if r.objects === 0 && (r.kind === 'kv' || r.kind === 'r2')} <span class="tag-chip">empty</span>{/if}</td>
+            <td><span class="kind">{KIND[r.kind]}</span> <span class="mono">{r.name}</span>{#if r.jurisdiction}{' '}<span class="tag-chip">{jurisdictionLabel(r.jurisdiction)}</span>{/if}{#if r.objects === 0 && (r.kind === 'kv' || r.kind === 'r2')}{' '}<span class="tag-chip">empty</span>{/if}</td>
             <td>
               {#if r.boundBy.length}
                 {#each r.boundBy as w, i (w)}{#if i}, {/if}<a class="mono" href={workerHref(w)}>{w}</a>{/each}

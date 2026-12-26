@@ -191,6 +191,7 @@
                 <div>
                   <p class="c-title">Read-only, as it should be</p>
                   {#if status.readScopes?.length}<div class="chips">{#each status.readScopes as s (s)}<span class="tag-chip">{s}</span>{/each}</div>{/if}
+                  {#if status.extraScopes.length}<p class="muted">Ambersight has no use for {status.extraScopes.join(', ')}. You can go on, and take {status.extraScopes.length === 1 ? 'it' : 'them'} off the token in the Cloudflare dashboard.</p>{/if}
                 </div>
               </li>
             {/if}

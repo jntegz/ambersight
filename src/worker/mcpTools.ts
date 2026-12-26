@@ -225,9 +225,9 @@ export const TOOLS: Tool[] = [
     },
     path: (a) => query('/api/resources', { account: a.account }),
     shape: (v: ResourcesView, a) => ({
-      complete: v.ready, idleAfterDays: v.windowDays,
+      complete: v.ready, ...(v.unreadWorkers?.length ? { bindingsNotReadable: v.unreadWorkers } : {}), idleAfterDays: v.windowDays,
       ...take(v.resources.filter((r) => (!a.kind || r.kind === a.kind) && (!a.status || r.status === a.status)), a, (r) => ({
-        kind: r.kind, name: r.name, id: r.id, status: r.status, boundBy: r.boundBy, lastUsed: r.lastActiveHour, bytes: r.bytes, objects: r.objects,
+        kind: r.kind, name: r.name, id: r.id, ...(r.jurisdiction ? { jurisdiction: r.jurisdiction } : {}), status: r.status, boundBy: r.boundBy, lastUsed: r.lastActiveHour, bytes: r.bytes, objects: r.objects,
       })),
     }),
   },

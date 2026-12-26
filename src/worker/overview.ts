@@ -2,13 +2,15 @@
 // No Cloudflare API calls happen on page view.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { resourceLabel } from '../shared/buckets';
 import { groupsFor, inScope } from '../shared/config';
 import { quoted } from '../shared/findings';
+import { grouped } from '../shared/grouped';
 import { SEVERITY_WEIGHT, type AccountSummary, type Finding, type Overview, type SelfCost, type Severity, type TimelineEntry, type WorkerSummary } from '../shared/types';
 import { FREE_DAILY, STORAGE_LIMITS, type QuotaMetric, type StorageKind } from '../shared/limits';
 import type { CostEstimate, PagesSummary, QuotaStatus, StorageStatus } from '../shared/types';
 import { FREE_DAILY_REQUESTS, projectLimitTime } from './checks';
-import { estimate, monthlyCost } from './cost';
+import { estimate, monthlyCost, monthUsage, perBilledPeriod } from './cost';
 import { accountStateQuery, configFrom, getSettings, isoHour, planFrom, settingsFrom, utcMidnight, type AccountRow, type Preloaded, type Settings } from './db';
 import type { Env } from './env';
 import { updateNotice } from './scan';
@@ -92,7 +94,7 @@ export async function buildOverview(env: Env, requested?: string | null, now = n
     db.prepare(`SELECT name, script FROM resources WHERE account = ?1 AND kind IN ('route','domain')`).bind(A),
     db.prepare('SELECT metric, SUM(value) AS v FROM quota_hourly WHERE account = ?1 AND hour >= ?2 GROUP BY metric').bind(A, midnight),
     wantCost
-      ? db.prepare('SELECT metric, SUM(value) AS v, MIN(hour) AS first FROM quota_hourly WHERE account = ?1 AND hour >= ?2 GROUP BY metric').bind(A, monthStart)
+      ? db.prepare(`SELECT metric, SUM(value) AS v, MIN(hour) AS first FROM quota_hourly WHERE account = ?1 AND hour >= ?2 GROUP BY metric, ${perBilledPeriod('substr(hour, 1, 10)')}`).bind(A, monthStart)
       : none,
     db.prepare('SELECT kind, id, bytes FROM storage_sizes WHERE account = ?1').bind(A),
     db.prepare(`SELECT kind, id, name FROM resources WHERE account = ?1 AND kind IN ('d1','kv','r2')`).bind(A),
@@ -107,7 +109,7 @@ export async function buildOverview(env: Env, requested?: string | null, now = n
         share: usedToday[q.metric] / q.limit, projectedLimitAt: projectLimitTime(now, usedToday[q.metric], q.limit),
       })).sort((a, b) => b.share - a.share)
     : [];
-  const names = new Map((resNames.results as { kind: string; id: string; name: string | null }[]).map((r) => [`${r.kind}|${r.id}`, r.name ?? r.id]));
+  const names = new Map((resNames.results as { kind: string; id: string; name: string | null }[]).map((r) => [`${r.kind}|${r.id}`, resourceLabel(r)]));
   const sizes = storageR.results as { kind: StorageKind; id: string; bytes: number }[];
   const caps = STORAGE_LIMITS[plan];
   const PRODUCT: Record<StorageKind, string> = { d1: 'D1', kv: 'KV', r2: 'R2', do: 'Durable Objects' };
@@ -127,11 +129,13 @@ export async function buildOverview(env: Env, requested?: string | null, now = n
   if (wantCost) {
     const month = quotaMonth.results as { metric: QuotaMetric; v: number; first: string }[];
     const firstHour = month.reduce<string | null>((m, r) => (!m || r.first < m ? r.first : m), null);
+    // A week, or as long as there is history: the first scan reads the 48 hours before it.
+    const weekFrom = Math.max(Date.parse(weekStart), settings.first_metrics_at ? Date.parse(settings.first_metrics_at) - 2 * DAY : 0);
     cost = estimate(
       now,
-      Object.fromEntries(month.map((r) => [r.metric, r.v])),
+      monthUsage(month),
       Object.fromEntries(totals),
-      perWorkerWeek(daily.results as { script: string; requests: number; cpu: number | null }[], (now.getTime() - new Date(weekStart).getTime()) / DAY),
+      perWorkerWeek(daily.results as { script: string; requests: number; cpu: number | null }[], (now.getTime() - weekFrom) / DAY),
       firstHour,
     );
     cost.budget = config.accounts[A]?.budgetUsd ?? null;
@@ -164,14 +168,12 @@ export async function buildOverview(env: Env, requested?: string | null, now = n
     if (i >= 0) s[i] = r.requests;
     spark7.set(r.script, s);
   }
-  const entryBy = new Map<string, string[]>();
-  for (const e of entries.results as { name: string; script: string | null }[]) {
-    if (e.script) entryBy.set(e.script, [...(entryBy.get(e.script) ?? []), e.name]);
-  }
+  const entryBy = grouped((entries.results as { name: string; script: string | null }[]).filter((e) => e.script), (e) => e.script!, (e) => e.name);
+  const openBy = grouped(open, (f) => f.script);
   const subdomain = settings.workers_subdomain;
 
   const summaries: WorkerSummary[] = visible.map((w) => {
-    const mine = open.filter((f) => f.script === w.name);
+    const mine = openBy.get(w.name) ?? [];
     const handlers: string[] = w.handlers ? JSON.parse(w.handlers) : [];
     return {
       name: w.name,
@@ -290,6 +292,9 @@ function perWorkerWeek(rows: { script: string; requests: number; cpu: number | n
   return [...by.values()].map((w) => ({ name: w.name, requests: w.requests * scale, cpuMs: w.cpuMs * scale }));
 }
 
+/** Deploys one timeline holds. Past them the oldest one listed is marked, so that the page can say so. */
+const TIMELINE_DEPLOYS = 300;
+
 /**
  * M8: every deployment across the fleet, newest first, with correlated findings marked. With `worker`,
  * only that Worker's deploys and audit entries, however busy the rest of the account is.
@@ -300,7 +305,7 @@ export async function buildTimeline(env: Env, account: string, days = 14, worker
   const config = configFrom(settings);
   const since = new Date(Date.now() - days * DAY).toISOString();
   const [deps, workers, findings, alerts, audit, incidents, pagesR] = await db.batch([
-    db.prepare('SELECT script, id, created_on, author, message, source FROM deployments WHERE account = ?1 AND created_on >= ?2 AND (?3 IS NULL OR script = ?3) ORDER BY created_on DESC LIMIT 300').bind(account, since, worker),
+    db.prepare(`SELECT script, id, created_on, author, message, source FROM deployments WHERE account = ?1 AND created_on >= ?2 AND (?3 IS NULL OR script = ?3) ORDER BY created_on DESC LIMIT ${TIMELINE_DEPLOYS + 1}`).bind(account, since, worker),
     db.prepare('SELECT name, tags FROM workers WHERE account = ?1').bind(account),
     db.prepare(`SELECT code, evidence FROM findings WHERE account = ?1 AND status <> 'resolved' AND evidence LIKE '%deployId%'`).bind(account),
     db.prepare('SELECT id, sent, alert_type, name, description FROM cf_alerts WHERE account = ?1 AND sent >= ?2 ORDER BY sent DESC LIMIT 100').bind(account, since),
@@ -324,7 +329,8 @@ export async function buildTimeline(env: Env, account: string, days = 14, worker
     const id = (JSON.parse(f.evidence) as { deployId?: string }).deployId;
     if (id) correlated.set(id, [...(correlated.get(id) ?? []), f.code]);
   }
-  const deploys: TimelineEntry[] = (deps.results as { script: string; id: string; created_on: string; author: string | null; message: string | null; source: string | null }[])
+  const deployRows = deps.results as { script: string; id: string; created_on: string; author: string | null; message: string | null; source: string | null }[];
+  const deploys: TimelineEntry[] = deployRows.slice(0, TIMELINE_DEPLOYS)
     .map((d) => ({ d, groups: groupsFor(config, d.script, tags.get(d.script) ?? []) }))
     .filter(({ d, groups }) => inScope(config, d.script, groups))
     .map(({ d, groups }) => ({
@@ -340,6 +346,7 @@ export async function buildTimeline(env: Env, account: string, days = 14, worker
       groups,
       correlated: correlated.get(d.id) ?? [],
     }));
+  if (deployRows.length > TIMELINE_DEPLOYS && deploys.length) deploys[deploys.length - 1].moreBefore = true;
   // Cloudflare's own notifications: account-wide, so they show under every group.
   const cf: TimelineEntry[] = (alerts.results as { id: string; sent: string; alert_type: string | null; name: string | null; description: string | null }[]).map((a) => ({
     kind: 'cf-alert',

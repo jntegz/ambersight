@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { defaultConfig, groupsFor, inScope, matchPattern, parseConfig, thresholdsFor } from '../src/shared/config';
 import { checkOf, groupFindings } from '../src/shared/findings';
 import type { Finding } from '../src/shared/types';
+import { parseRange } from '../src/worker/analytics';
 import { runChecks, type WorkerMeta, type WorkerStats } from '../src/worker/checks';
 import { cronStats } from '../src/worker/scan';
 import { accessCovers, hostOf, monthsBetween } from '../src/worker/hygiene';
@@ -130,7 +131,23 @@ describe('hygiene helpers', () => {
   });
 });
 
+describe('a schedule with a numeric weekday', () => {
+  it('raises no missed run for a Worker that ran on the day Cloudflare means', () => {
+    const from = new Date('2026-11-08T12:00:00Z'); // Sunday
+    const to = new Date('2026-11-09T12:00:00Z');
+    const ran = new Map([['2026-11-08T17:00:00Z', { runs: 1, failures: 0, cpu_max_ms: null }]]);
+    expect(cronStats('weekly', ['0 17 * * 1'], ran, from, to)).toMatchObject({ expected: 1, observed: 1, consecutiveBad: 0 });
+    // From Monday noon on nothing is due, so there is nothing to miss.
+    expect(cronStats('weekly', ['0 17 * * 1'], new Map(), to, new Date('2026-11-10T12:00:00Z'))).toBeNull();
+  });
+});
+
 describe('input limits', () => {
+  it('refuses names that every object has, such as "constructor", as a threshold or a range', () => {
+    expect(() => parseConfig({ ...defaultConfig(), thresholds: { ...defaultConfig().thresholds, constructor: 1 } })).toThrow(/constructor is not a known threshold/);
+    for (const name of ['constructor', 'toString', '__proto__', 'bogus', '', undefined]) expect(parseRange(name, '30d')).toBe('30d');
+    expect(parseRange('24h', '30d')).toBe('24h');
+  });
   it('rejects out-of-range cron fields instead of looping over them', () => {
     expect(() => parseCron('0-1000000000 * * * *')).toThrow(/out of range/);
     expect(() => parseCron('0-1e9 * * * *')).toThrow(/out of range/);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { passphraseProblem } from '../shared/passphrase';
+import { unexpectedPermissions } from '../shared/token';
 import { passkeyCount } from './auth';
 import type { SetupStatus } from '../shared/types';
 import { CfClient } from './cf';
@@ -12,9 +13,12 @@ import { operatorAddresses, recipients as allowedRecipients, SYSTEM_ALERT_UNDELI
 import { repoAllowlist } from './packages';
 import { safeError } from './redact';
 
-/** Permission groups that can change something. Names look like "Workers Scripts Write" or "... Edit". */
+/**
+ * Permission groups that can change something: every one whose name does not end in "Read". A list of
+ * words that sound like changes would let through a name nobody thought of, such as "Zero Trust: Seats".
+ */
 export function writeScopes(permissions: string[]): string[] {
-  return permissions.filter((p) => /\b(write|edit|admin|delete|purge|revoke)\b/i.test(p));
+  return [...new Set(permissions.filter((p) => !/\bread$/i.test(p.trim())))];
 }
 
 /**
@@ -40,6 +44,7 @@ export async function setupStatus(env: Env, opts: { accountId?: string; behindAc
     detectedPlan: null,
     writeScopes: null,
     readScopes: null,
+    extraScopes: [],
     email: { configured: Boolean(env.EMAIL && env.EMAIL_FROM && recipients.length), from: env.EMAIL_FROM || null, to: recipients, operators, systemAlertUndelivered: operators.length ? null : (settings[SYSTEM_ALERT_UNDELIVERED] ?? null) },
     webhook: { configured: Boolean(env.WEBHOOK_URL), kind: env.WEBHOOK_URL ? webhookKind(env.WEBHOOK_URL) : null },
     setupDone: settings.setup_done === '1',
@@ -75,6 +80,7 @@ export async function setupStatus(env: Env, opts: { accountId?: string; behindAc
       detectedPlan,
       writeScopes: perms ? writeScopes(perms) : null,
       readScopes: perms ? perms.filter((p) => !writeScopes([p]).length) : null,
+      extraScopes: perms ? unexpectedPermissions(perms).filter((p) => !writeScopes([p]).length) : [],
     };
   } catch (e) {
     return { ...base, tokenError: safeError((e as Error).message) };

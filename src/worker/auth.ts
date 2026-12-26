@@ -187,6 +187,9 @@ export const markOlderTokens = (db: D1Database, generation: string) => db.prepar
 export async function passphraseChangeStatements(env: Env, next: string, s: CredentialSettings): Promise<D1PreparedStatement[]> {
   const db = env.DB;
   return [
+    // Fails the whole batch if a passkey was added after the caller looked (settings.value is NOT
+    // NULL): a new generation would open passphrase sign-in again beside that passkey.
+    db.prepare(`INSERT INTO settings (key, value) SELECT 'passphrase_hash', NULL WHERE EXISTS (SELECT 1 FROM passkeys)`),
     // With no credential in force there is no generation: 'none' never matches one.
     markOlderTokens(db, (await credentialGeneration(env, s)) ?? 'none'),
     ...(await storePassphrase(env, next, s)),
@@ -229,6 +232,8 @@ export interface SessionInfo {
   passkey: string | null;
   /** ms since epoch; 0 for a session from before this was recorded. */
   createdAt: number;
+  /** The credential generation that issued it. Never sent to a client. */
+  generation: string;
 }
 
 export const readSession = async (env: Env, cookieHeader: string | null): Promise<SessionInfo | null> => (await readSessionWith(env, cookieHeader, () => [])).session;
@@ -256,7 +261,7 @@ export async function readSessionWith(
   ]);
   const row = (own.results as (CredentialSettings & { cred: string; method: SessionMethod; passkey: string | null; created_at: number })[])[0];
   if (!row || row.cred !== (await credentialGeneration(env, row))) return { session: null, results };
-  return { session: { id, digest, method: row.method, passkey: row.passkey, createdAt: row.created_at }, results };
+  return { session: { id, digest, method: row.method, passkey: row.passkey, createdAt: row.created_at, generation: row.cred }, results };
 }
 
 /**
@@ -496,7 +501,10 @@ export async function login(env: Env, passphrase: string, ip: string, now = Date
   const recovery = state === 'recovery';
   const session = await newSession(db, { generation, method: recovery ? 'recovery' : 'passphrase', now });
   const issued = device ? null : await issueDevice(db, generation, now);
-  await db.batch([
+  const stored = db.batch([
+    // The state was read before the passphrase check took its time. If the first passkey was added
+    // since, this row breaks NOT NULL on expires_at, so nothing in this batch is stored.
+    ...(recovery ? [] : [db.prepare(`INSERT INTO sessions (id, expires_at) SELECT 'locked', NULL WHERE EXISTS (SELECT 1 FROM passkeys)`)]),
     ...session.statements,
     ...successStatements(db, key, now, true),
     // A recovery counts once: the generation it signed in under is locked in turn.
@@ -516,6 +524,12 @@ export async function login(env: Env, passphrase: string, ip: string, now = Date
       await handleOf(session.id), new Date(now), recovery ? ((await opts.noticeTo?.()) ?? []) : [],
     ),
   ]);
+  try {
+    await stored;
+  } catch (e) {
+    if (!recovery && (await hasPasskeys(db))) return { ok: false, status: 403, error: PASSPHRASE_LOCKED };
+    throw e;
+  }
   return { ok: true, cookie: session.cookie, ...(issued ? { deviceCookie: issued.cookie } : {}), ...(recovery ? { recovery } : {}) };
 }
 

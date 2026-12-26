@@ -13,15 +13,15 @@
 
   onMount(() => {
     const key = `ambersight-visit-${account ?? ''}`;
+    const now = new Date().toISOString();
     let last: string | null = null;
-    try {
-      last = localStorage.getItem(key);
-      localStorage.setItem(key, new Date().toISOString());
-    } catch {}
-    // Only after a real gap: reloading the page should not show it again.
+    try { last = localStorage.getItem(key); } catch {}
+    const seen = () => { try { localStorage.setItem(key, now); } catch {} };
+    // Only after a real gap: reloading the page should not show it again. The visit counts once the
+    // changes are here: after a failed request the next one still tells about them.
     if (last && Date.now() - Date.parse(last) > 10 * 60_000) {
-      api.changes(last, account ?? undefined).then((v) => (view = v), () => {});
-    }
+      api.changes(last, account ?? undefined).then((v) => { view = v; seen(); }, () => {});
+    } else seen();
   });
   const any = $derived(view && view.opened + view.escalated + view.resolved > 0);
   const VERB = { opened: 'New', reopened: 'Back', escalated: 'Worse', resolved: 'Resolved' } as const;

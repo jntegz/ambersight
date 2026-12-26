@@ -8,6 +8,8 @@ import { applySavedTheme } from './lib/theme';
 applySavedTheme();
 
 mount(App, { target: document.getElementById('app')! });
+// Only now: if starting the app fails, the message in index.html is all there is to see.
+document.getElementById('not-started')?.remove();
 
 // Installable app: open the dashboard offline with the last data it showed (see public/sw.js).
 // Not under the Vite dev server (it serves /src/*.ts, which the cache must not keep).

@@ -5,14 +5,28 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
     <meta name="referrer" content="no-referrer" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'" />
     <meta name="theme-color" content="#FFFCF8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>Ambersight</title>
+    <style>
+      /* Here and not in styles.css: that file may be the one that did not arrive. */
+      #not-started { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; padding: 24px; text-align: center; font-family: var(--font, system-ui, sans-serif); visibility: hidden; animation: not-started 0s 5s forwards; }
+      #not-started p { max-width: 44ch; margin: 0; }
+      @keyframes not-started { to { visibility: visible; } }
+    </style>
   </head>
   <body>
     <div id="app"></div>
+    <!--
+      Seen only when the app has not started after 5 seconds: most often a new version was deployed
+      moments ago and one of its scripts is not available everywhere yet. main.ts removes it.
+    -->
+    <div id="not-started" role="status">
+      <p>Ambersight has not loaded yet. If it was updated a moment ago, some of its files may still be on their way.</p>
+      <a href="/">Reload</a>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

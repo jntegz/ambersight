@@ -31,6 +31,7 @@
 </script>
 
 <script lang="ts">
+  import { areaPath, linePath } from '../lib/chartPath';
   import { downloadCsv } from '../lib/download';
   import { mergeMarkers, type ChartMarker } from '../lib/markers';
   let {
@@ -74,17 +75,6 @@
     critical: 'var(--critical)', healthy: 'var(--healthy)', warning: 'var(--warning-text)',
   };
 
-  function path(values: (number | null)[], from = 0, to = values.length) {
-    let d = '';
-    let pen = false;
-    for (let i = from; i < to; i++) {
-      const v = values[i];
-      if (v == null) { pen = false; continue; }
-      d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`;
-      pen = true;
-    }
-    return d;
-  }
 
   // X labels: about one per 90 px, counted back from the newest bucket.
   const every = $derived(Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 90)))));
@@ -118,7 +108,9 @@
   }
   const shownMarkers = $derived(mergeMarkers(markers));
   const markerAt = $derived(new Map(shownMarkers.map((m) => [m.index, m])));
-  const empty = $derived(series.every((s) => s.values.every((v) => !v)));
+  // Bars count things, and a bucket nothing was stored for counts none. In a line, 0 is a reading:
+  // an error rate of 0% is not "no data".
+  const empty = $derived(series.every((s) => s.values.every((v) => (s.kind === 'bar' ? !v : v == null))));
   /** What a screen reader says for one bucket. */
   function readout(i: number): string {
     if (i < 0 || !labels[i]) return 'No data';
@@ -180,10 +172,10 @@
           {/each}
         {:else}
           {#if s.kind === 'area'}
-            <path class="area" d="{path(s.values)} L{x(n - 1)} {y(0)} L{x(0)} {y(0)} Z" fill={COLOR[s.tone ?? 'accent']} />
+            <path class="area" d={areaPath(s.values, x, y)} fill={COLOR[s.tone ?? 'accent']} />
           {/if}
-          <path class="line" class:dashed={s.dashed} d={path(s.values, 0, partialLast ? n - 1 : n)} stroke={COLOR[s.tone ?? 'accent']} />
-          {#if partialLast && n > 1}<path class="line partial" d={path(s.values, n - 2, n)} stroke={COLOR[s.tone ?? 'accent']} />{/if}
+          <path class="line" class:dashed={s.dashed} d={linePath(s.values, x, y, 0, partialLast ? n - 1 : n)} stroke={COLOR[s.tone ?? 'accent']} />
+          {#if partialLast && n > 1}<path class="line partial" d={linePath(s.values, x, y, n - 2, n)} stroke={COLOR[s.tone ?? 'accent']} />{/if}
         {/if}
       {/each}
       {#if active !== null}

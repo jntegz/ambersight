@@ -23,6 +23,8 @@ const MAX_ALERT_ROWS = 50;
 /** Lines one chat message shows, and how long one may be. */
 const MAX_CHAT_ROWS = 20;
 const MAX_CHAT_LINE = 500;
+/** How long a webhook may take to answer. The scan waits for it, so a silent server must not hold the run. */
+const WEBHOOK_TIMEOUT_MS = 10_000;
 /**
  * How long a run holds findings or digest parts it is about to send. Shorter than the 13 minutes
  * between two scans of an account, so what a crashed run or a failed send left behind is retried
@@ -181,7 +183,7 @@ export async function sendWebhook(url: string, title: string, rows: Row[], note?
       : kind === 'telegram' ? json({ chat_id: new URL(url).searchParams.get('chat_id'), text })
       : { method: 'POST', headers: { Title: title.slice(0, 200) }, body: text || title };
   }
-  const res = await allowedFetch(url, init, url);
+  const res = await allowedFetch(url, { ...init, signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS) }, url);
   if (!res.ok) throw new Error(`Webhook answered ${res.status}`);
   return { delivered: shown.map((r) => r.id), omitted: rows.length - shown.length + more };
 }
@@ -601,30 +603,29 @@ export async function sendSystemAlert(env: Env, now: Date, config: Config, messa
 
 /**
  * The notice about a change made from the dashboard (adminNotice.ts). Deliberately not routed by
- * severity and not held for quiet hours: the session that made the change can set both. True if
- * any channel carried it.
+ * severity and not held for quiet hours: the session that made the change can set both. Returns the
+ * ids of the rows some channel really carried: a chat message may have room for only part of them.
  */
-export async function sendAdminNotice(env: Env, to: string[], rows: Row[], more = 0): Promise<boolean> {
+export async function sendAdminNotice(env: Env, to: string[], rows: Row[], more = 0): Promise<Set<string>> {
   const title = 'Detection or access settings changed';
-  let sent = false;
+  const carried = new Set<string>();
   if (to.length && emailReady(env)) {
     try {
       const intro = `Made from a dashboard session. If it was you, there is nothing to do.${more ? ` ${n(more)} more follow in the next notice.` : ''}`;
       await sendEmail(env, to, `Ambersight: ${title.toLowerCase()}`, render(title, intro, rows));
-      sent = true;
+      for (const r of rows) carried.add(r.id);
     } catch (e) {
       console.error(safeError((e as Error).message));
     }
   }
   if (env.WEBHOOK_URL) {
     try {
-      await sendWebhook(env.WEBHOOK_URL, `Ambersight: ${title.toLowerCase()}`, rows, 'Made from a dashboard session. If it was you, there is nothing to do.', more);
-      sent = true;
+      for (const id of (await sendWebhook(env.WEBHOOK_URL, `Ambersight: ${title.toLowerCase()}`, rows, 'Made from a dashboard session. If it was you, there is nothing to do.', more)).delivered) carried.add(id);
     } catch (e) {
       console.error(safeError((e as Error).message));
     }
   }
-  return sent;
+  return carried;
 }
 
 /** Settings › Test message. E-mail goes to the operators, like the alerts it stands in for. */

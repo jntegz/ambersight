@@ -4,10 +4,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /// <reference types="node" />
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { adminEventStatements, type AdminEvent } from '../src/worker/adminLog';
 import { login, readSession, sessionDigest } from '../src/worker/auth';
 import type { Env } from '../src/worker/env';
 import worker, { usageBuffer } from '../src/worker/index';
-import { assertionOptions, confirmWithPasskey, issueChallenge, passkeySignIn } from '../src/worker/passkeys';
+import { addPasskey as storePasskey, assertionOptions, confirmWithPasskey, issueChallenge, passkeySignIn, registrationOptions, removePasskey } from '../src/worker/passkeys';
 import { decodeCbor, derToRaw, relyingPartyOf, WebAuthnError } from '../src/worker/webauthn';
 import { createD1 } from './d1';
 import { fakeFetch } from './fixtures';
@@ -267,6 +268,27 @@ describe('sensitive steps with passkeys', () => {
     expect(await e.DB.prepare(`SELECT value FROM settings WHERE key = 'passphrase_hash'`).first()).toBeNull();
   });
 
+  it('a passphrase change that the first passkey overtakes stores nothing', async () => {
+    const e = env();
+    const session = await signIn(e);
+    const key = await SoftPasskey.make(ORIGIN);
+    const NEXT = 'violet anchor quietly mends';
+    // The new passphrase is hashed after the route has seen that no passkey exists yet.
+    const deriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+    const spy = vi.spyOn(crypto.subtle, 'deriveBits').mockImplementationOnce(async (...args) => {
+      expect((await addPasskey(e, session, key)).status).toBe(200);
+      return deriveBits(...args);
+    });
+    const r = await send(e, session, '/api/passphrase', { current: PASS, next: NEXT });
+    spy.mockRestore();
+    expect(r.status).toBe(409);
+    expect(await json(r)).toMatchObject({ error: expect.stringMatching(/only for recovery/) });
+    expect(await e.DB.prepare(`SELECT value FROM settings WHERE key = 'passphrase_hash'`).first()).toBeNull();
+    // The passphrase stays off, and the session that added the passkey stays signed in.
+    expect(await login(e, NEXT, '2.2.2.2')).toMatchObject({ ok: false, status: 403 });
+    expect(await readSession(e, session)).not.toBeNull();
+  });
+
   it('in the setup wizard, a passkey replaces the need for a stronger passphrase, and the passphrase cannot be replaced', async () => {
     vi.stubGlobal('fetch', fakeFetch().fn);
     const WEAK = 'password1234';
@@ -305,6 +327,23 @@ describe('removing passkeys and ending sessions', () => {
     const { e, session, key } = await withPasskey();
     expect(await json(await send(e, session, `/api/passkeys/${key.id}/remove`))).toMatchObject({ code: 'passkey_required' });
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM passkeys').first('n')).toBe(1);
+  });
+
+  it('a sign-in that the removal overtakes gets no session', async () => {
+    const { e, session, key } = await withPasskey();
+    const verify = crypto.subtle.verify.bind(crypto.subtle);
+    const removals: Response[] = [];
+    // By the time it checks the signature, the sign-in has already read the passkey.
+    const spy = vi.spyOn(crypto.subtle, 'verify').mockImplementationOnce(async (...args) => {
+      removals.push(await send(e, session, `/api/passkeys/${key.id}/remove`, { passkey: await confirmation(e, session, key) }));
+      return verify(...args);
+    });
+    const r = await passkeyLogin(e, key);
+    spy.mockRestore();
+    expect(removals.map((x) => x.status)).toEqual([200]);
+    expect(r.status).toBe(401);
+    expect(cookieFrom(r, '__Host-as_session')).toBe('');
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM sessions WHERE passkey = ?1').bind(key.id).first('n')).toBe(0);
   });
 
   it('can sign out every other session', async () => {
@@ -358,5 +397,98 @@ describe('recovery', () => {
     const recovered = pair((await send(replaced, '', '/api/login', { passphrase: replaced.ADMIN_PASSPHRASE })).headers.getSetCookie()[0]);
     await e.DB.prepare('UPDATE sessions SET created_at = ?1 WHERE id = ?2').bind(Date.now() - 11 * 60_000, await sessionDigest(recovered.split('=')[1])).run();
     expect(await json(await send(replaced, recovered, `/api/passkeys/${key.id}/remove`))).toMatchObject({ code: 'passkey_required' });
+  });
+});
+
+describe('a passphrase sign-in that overlaps with adding the first passkey', () => {
+  it('is refused and stores no session', async () => {
+    const e = env();
+    const mine = await signIn(e);
+    const key = await SoftPasskey.make(ORIGIN);
+    let raced = false;
+    // The passkey is stored after login checked that the passphrase may sign in, and before it stores its session.
+    const DB = new Proxy(e.DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop) as unknown;
+        if (prop !== 'batch') return typeof value === 'function' ? value.bind(target) : value;
+        return async (statements: D1PreparedStatement[]) => {
+          if (!raced && statements.some((s) => /INSERT INTO sessions/.test((s as unknown as { sql: string }).sql))) {
+            raced = true;
+            expect((await addPasskey(e, mine, key)).status).toBe(200);
+          }
+          return target.batch(statements);
+        };
+      },
+    });
+
+    const r = await login({ ...e, DB }, PASS, '2.2.2.2');
+    expect(raced).toBe(true);
+    expect(r).toMatchObject({ ok: false, status: 403 });
+    // Only the session that added the passkey is left, and the refused sign-in is not in the log.
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM sessions').first('n')).toBe(1);
+    expect(await readSession(e, mine)).not.toBeNull();
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM known_devices').first('n')).toBe(0);
+  });
+
+  it('still signs in while there is no passkey', async () => {
+    expect(await login(env(), PASS, '2.2.2.2')).toMatchObject({ ok: true });
+  });
+});
+
+describe('adding a passkey while the last one is removed', () => {
+  // `log` is awaited just before each batch is written, so that is where the other request gets in.
+  const NEW = 'brand new recovery secret';
+
+  async function race() {
+    const { e, session, key } = await withPasskey();
+    const s = (await readSession(e, session))!;
+    const second = await SoftPasskey.make(ORIGIN);
+    const answer = await second.create((await registrationOptions(e.DB, RP, s)) as never);
+    return { e, s, key, answer };
+  }
+
+  async function expectRecoverable(e: Env) {
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM passkeys').first('n')).toBe(1);
+    expect(await e.DB.prepare(`SELECT value FROM settings WHERE key = 'passkey_lock'`).first('value')).not.toBeNull();
+    expect(await login(e, PASS, '1.1.1.1')).toMatchObject({ ok: false, status: 403 });
+    expect(await login({ ...e, ADMIN_PASSPHRASE: NEW }, NEW, '1.1.1.1')).toMatchObject({ ok: true, recovery: true });
+  }
+
+  it('keeps recovery possible when the removal is stored first', async () => {
+    const { e, s, key, answer } = await race();
+    const r = await storePasskey(e, answer, RP, s, 'Phone', async () => {
+      expect(await removePasskey(e, key.id, s, async () => [])).toMatchObject({ ok: true });
+      return [];
+    });
+    expect(r).toMatchObject({ ok: true });
+    await expectRecoverable(e);
+  });
+
+  const logOf = (e: Env) => async (events: AdminEvent[]) => adminEventStatements(e.DB, events, 'session x', new Date());
+  const logged = async (e: Env) => (await e.DB.prepare(`SELECT target FROM admin_events WHERE action = 'passkey.removed' ORDER BY id`).all<{ target: string }>()).results.map((x) => x.target);
+
+  it('keeps recovery possible when the new passkey is stored first', async () => {
+    const { e, s, key, answer } = await race();
+    const r = await removePasskey(e, key.id, s, async (events) => {
+      expect(await storePasskey(e, answer, RP, s, 'Phone', async () => [])).toMatchObject({ ok: true });
+      return logOf(e)(events);
+    });
+    // It was the only one when the removal began, and is not the last one when it is stored.
+    expect(r).toEqual({ ok: true, last: false });
+    expect(await logged(e)).toEqual([expect.not.stringContaining('turned back on')]);
+    await expectRecoverable(e);
+  });
+
+  it('says that the passphrase is back when two removals together take the last two', async () => {
+    const { e, s, key, answer } = await race();
+    expect(await storePasskey(e, answer, RP, s, 'Phone', async () => [])).toMatchObject({ ok: true });
+    const phone = await e.DB.prepare(`SELECT id FROM passkeys WHERE name = 'Phone'`).first<string>('id');
+    const r = await removePasskey(e, key.id, s, async (events) => {
+      expect(await removePasskey(e, phone!, s, logOf(e))).toEqual({ ok: true, last: false });
+      return logOf(e)(events);
+    });
+    expect(r).toEqual({ ok: true, last: true });
+    expect(await logged(e)).toEqual(['"Phone"', expect.stringMatching(/, passphrase sign-in turned back on$/)]);
+    expect(await login(e, PASS, '1.1.1.1')).toMatchObject({ ok: true });
   });
 });

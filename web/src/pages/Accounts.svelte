@@ -5,8 +5,11 @@
   import Icon from '../components/Icon.svelte';
   import { compact, num, pct, timeAgo } from '../lib/api';
 
-  let { accounts, selected, query, onSelect }: {
+  let { accounts, error = '', onRetry, selected, query, onSelect }: {
     accounts: AccountSummary[] | null;
+    /** Why the list could not be read; an earlier list stays. */
+    error?: string;
+    onRetry: () => void;
     selected: string | null;
     query: string;
     onSelect: (id: string) => void;
@@ -33,12 +36,17 @@
       {#if accounts}
         {num(accounts.length)} accounts · {num(totals.workers)} Workers ·
         {#if totals.critical}<strong class="crit">{num(totals.critical)} critical</strong>{:else}no critical findings{/if}{#if totals.warning}{' '}· {num(totals.warning)} warnings{/if}
-      {:else}Loading…{/if}
+      {:else if !error}Loading…{/if}
     </p>
   </div>
 </header>
 
-{#if !accounts}
+{#if error}
+  <div class="card empty"><p role="alert">The accounts could not be read: {error}</p><button type="button" onclick={onRetry}>Try again</button></div>
+{/if}
+{#if !accounts && error}
+  <!-- Said above. -->
+{:else if !accounts}
   <div class="card empty muted" aria-busy="true"><p>Loading accounts…</p></div>
 {:else if !visible.length}
   <div class="card empty muted"><p>No account matches "{query}".</p></div>

@@ -156,6 +156,9 @@ async function checkAnswer(
       passkey: row,
       statements: [
         await spendChallenge(db, client.challenge, expires),
+        // Fails the whole batch if the passkey was removed since it was read above (expires_at is NOT
+        // NULL), so an answer in flight cannot outlive its passkey.
+        db.prepare('INSERT INTO webauthn_used (digest, expires_at) SELECT ?1, NULL WHERE NOT EXISTS (SELECT 1 FROM passkeys WHERE id = ?1)').bind(row.id),
         db.prepare('UPDATE passkeys SET sign_count = ?2, backed_up = ?3, last_used_at = ?4 WHERE id = ?1').bind(row.id, result.signCount, result.backedUp ? 1 : 0, new Date(now).toISOString()),
       ],
     };
@@ -246,7 +249,8 @@ export async function addPasskey(
             // Known browsers only let the passphrase through a pause, which no longer applies.
             db.prepare('DELETE FROM known_devices'),
           ]
-        : []),
+        // The last passkey, and the lock with it, may have been removed since the count above.
+        : [db.prepare(`INSERT INTO settings (key, value) VALUES ('passkey_lock', ?1) ON CONFLICT(key) DO NOTHING`).bind(generation)]),
       ...(await log([{ action: 'passkey.added', target: `"${label}"${first ? ', passphrase sign-in turned off' : ''}`, notice: true }])),
     ]);
   } catch (e) {
@@ -282,12 +286,19 @@ export async function removePasskey(
   const db = env.DB;
   const row = await db.prepare('SELECT name FROM passkeys WHERE id = ?1').bind(id).first<{ name: string }>();
   if (!row) return { ok: false, status: 400, error: 'No such passkey.' };
-  const last = (await passkeyCount(db)) === 1;
-  await db.batch([
+  // Whether it was the last one is decided in the batch, not counted before it: two can be removed at
+  // the same moment, or one added meanwhile.
+  const left = 'SELECT 1 FROM passkeys';
+  const removed = { action: 'passkey.removed', target: `"${row.name}"`, notice: true };
+  const [, , , remaining] = await db.batch([
     db.prepare('DELETE FROM passkeys WHERE id = ?1').bind(id),
     db.prepare('DELETE FROM sessions WHERE passkey = ?1 AND id <> ?2').bind(id, session.digest),
-    ...(last ? [db.prepare(`DELETE FROM settings WHERE key = 'passkey_lock'`)] : []),
-    ...(await log([{ action: 'passkey.removed', target: `"${row.name}"${last ? ', passphrase sign-in turned back on' : ''}`, notice: true }])),
+    db.prepare(`DELETE FROM settings WHERE key = 'passkey_lock' AND NOT EXISTS (${left})`),
+    db.prepare(`${left} LIMIT 1`),
+    ...(await log([
+      { ...removed, when: `EXISTS (${left})` },
+      { ...removed, target: `${removed.target}, passphrase sign-in turned back on`, when: `NOT EXISTS (${left})` },
+    ])),
   ]);
-  return { ok: true, last };
+  return { ok: true, last: remaining.results.length === 0 };
 }

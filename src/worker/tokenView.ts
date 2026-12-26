@@ -25,12 +25,12 @@ export const PLAIN_EVIDENCE = new Set([
   '_cleanup', 'action', 'advisories', 'ageMonths', 'alsoOn', 'at', 'averageSubrequests', 'binding', 'boundTo', 'budget', 'changedAt', 'compatibilityDate',
   'cpuMaxMs', 'cpuP99Ms', 'd1', 'database', 'days', 'deployId', 'deployed', 'deployedAt', 'domain', 'error', 'errors', 'estimatedGbPerDay',
   'estimatedGbPerMonth', 'exceeded', 'expected', 'expiresOn', 'extraPerHour', 'failures', 'flags', 'forecast', 'format', 'freeAllocation',
-  'freeGbPerDay', 'historyHours', 'hosts', 'inARow', 'keys', 'kv', 'largest', 'lastHour', 'lastUsed', 'leavesBehind', 'limit', 'limitMonths',
-  'limitMs', 'logpush', 'major', 'missingInOther', 'missingInProduction', 'monthToDate', 'noticed', 'objects', 'observed', 'opsPerHour', 'other',
-  'outdated', 'pagesDev', 'permissions', 'previews', 'production', 'project', 'projectedLimitAt', 'query', 'queues', 'r2', 'record', 'requests',
-  'requests24h', 'requestsInThoseHours', 'resource', 'route', 'rowsRead', 'runs', 'runtimeCriticalHigh', 'runtimeMajor', 'samplingRate', 'since', 'size', 'split', 'stage', 'status',
-  'stillUsed', 'stored', 'tailConsumer', 'target', 'threshold', 'total', 'type', 'uncovered', 'usageModel', 'used', 'usedToday', 'usualHour',
-  'usualRate', 'variables', 'vulnerable', 'worker', 'workersDev', 'zone',
+  'freeGbPerDay', 'historyHours', 'hosts', 'inARow', 'index', 'jurisdiction', 'keys', 'kv', 'largest', 'lastHour', 'lastUsed', 'leavesBehind', 'limit', 'limitMonths', 'lost',
+  'limitMs', 'logpush', 'major', 'mayBe', 'missingInOther', 'missingInProduction', 'monthToDate', 'noticed', 'objects', 'observed', 'oldest', 'opsPerHour', 'other',
+  'outdated', 'pagesDev', 'periodEnds', 'permissions', 'previews', 'production', 'project', 'projectedLimitAt', 'query', 'queue', 'queues', 'r2', 'record', 'requests',
+  'requests24h', 'requestsInThoseHours', 'resource', 'route', 'rowsRead', 'runs', 'runtimeCriticalHigh', 'runtimeMajor', 'samplingRate', 'since', 'size', 'spent', 'split', 'stage', 'status',
+  'stillUsed', 'stored', 'tailConsumer', 'target', 'threeHoursEarlier', 'threshold', 'total', 'type', 'uncovered', 'usageModel', 'used', 'usedToday', 'usualHour',
+  'usualRate', 'variables', 'vulnerable', 'waiting', 'worker', 'workersDev', 'zone',
 ]);
 /** The one kind of change note that comes from Ambersight's own facts and not from the audit log. */
 const BINDING_CHANGE = /^binding .* was removed$/;

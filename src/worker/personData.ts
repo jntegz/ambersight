@@ -234,7 +234,14 @@ export const CURSOR_REFUSED = 'Start again: this search can no longer continue.'
 /** The same identifier for what is signed: addresses match in any case, names do not. */
 const signedForm = (identifier: string) => (isAddress(identifier) ? identifier.toLowerCase() : identifier);
 
-/** An HMAC keyed by the session cookie, so what it signs is good for this session only. */
+/**
+ * The key for what these steps sign. The cookie ties it to one session. The credential generation,
+ * which no client is ever sent, keeps whoever holds the cookie from signing a cursor of their own
+ * and so skipping the passphrase or passkey.
+ */
+export const stepKey = (generation: string, cookie: string) => `${generation}:${cookie}`;
+
+/** An HMAC keyed by stepKey, so what it signs is good for this session only. */
 async function sessionMac(session: string, text: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', enc.encode(session), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);

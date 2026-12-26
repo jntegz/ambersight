@@ -1,7 +1,10 @@
 <!-- Group scope control: segmented pills for a few groups, a select for many. Renders nothing without groups. -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
-  let { groups, value = $bindable('') }: { groups: string[]; value?: string } = $props();
+  import { sortNames } from '../lib/sortNames';
+
+  let { groups: given, value = $bindable('') }: { groups: string[]; value?: string } = $props();
+  const groups = $derived(sortNames(given));
 </script>
 
 {#if groups.length && groups.length <= 5}

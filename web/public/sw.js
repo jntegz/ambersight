@@ -151,6 +151,13 @@ async function keepShell(res) {
     const p = new URL(key.url).pathname;
     if (p.startsWith('/assets/') && !html.includes(p) && !p.includes('inter-')) await shell.delete(key);
   }
+  // Pages the app loads on demand (the build names them here): kept now, since not every browser
+  // fetches them ahead, and offline is too late. The others arrive with the page itself.
+  for (const [, p] of html.matchAll(/<link rel="prefetch"[^>]*href="(\/assets\/[^"]+)"/g)) {
+    if (await shell.match(p)) continue;
+    const file = await fetch(p).catch(() => null);
+    if (file && isStaticAnswer(file)) await shell.put(p, file);
+  }
 }
 
 async function navigation(e, req) {

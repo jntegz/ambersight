@@ -84,8 +84,10 @@ export async function deliverAdminNotices(env: Env, now = new Date()): Promise<v
     await db.batch([mark('none'), clear]);
     return;
   }
-  if (await sendAdminNotice(env, to, rows.map(rowOf), results.length - rows.length)) {
-    await db.batch([mark('sent'), clear]);
+  const carried = await sendAdminNotice(env, to, rows.map(rowOf), results.length - rows.length);
+  if (carried.size) {
+    // A chat message has room for some rows only. The others stay pending for the next notice.
+    await db.batch([mark('sent', rows.filter((r) => carried.has(rowOf(r).id))), clear]);
     return;
   }
   // Nothing accepted it: try again after the cooldown, and stop once it is too old to matter.

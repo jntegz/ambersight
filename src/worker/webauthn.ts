@@ -119,7 +119,6 @@ export function decodeCbor(data: Uint8Array, start = 0): { value: Cbor; end: num
 
 export const FLAG_UP = 0x01;
 export const FLAG_UV = 0x04;
-export const FLAG_BE = 0x08;
 export const FLAG_BS = 0x10;
 const FLAG_AT = 0x40;
 const FLAG_ED = 0x80;

@@ -1,9 +1,11 @@
 // Read-only Cloudflare API client. Every method is a GET or a GraphQL query.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { bucketId } from '../shared/buckets';
 import { isGithubRepo, isRepoDir } from '../shared/config';
 import type { QuotaMetric, StorageKind } from '../shared/limits';
 import type { BuildSource } from '../shared/types';
+import { OUTBOUND_TIMEOUT_MS } from './net';
 
 const API = 'https://api.cloudflare.com/client/v4';
 
@@ -20,7 +22,20 @@ export class CronRunsTruncated extends Error {
   }
 }
 
+/** An outage or a limit that the next scan may not meet, as opposed to a field or dataset the account lacks. */
+export function isTransient(e: unknown): boolean {
+  if (!(e instanceof CfApiError)) return true; // the request itself failed
+  return e.status >= 500 || e.status === 429 || /time[d ]?\s?out|try again|temporar|internal|rate limit|too many requests|unavailable right now/i.test(e.message);
+}
+
+const HOUR = 3_600_000;
 const CRON_RUNS_LIMIT = 10_000;
+/** Rows a GraphQL dataset answers with at most. An answer of that size was cut off somewhere. */
+const ROW_LIMIT = 10_000;
+/** Pages read of each storage list at most, a thousand entries each (a hundred for Queues). */
+const STORAGE_PAGES = 5;
+/** Cloudflare gives Pages projects ten at a time. */
+const PAGES_PER_PAGE = 10;
 
 export interface ApiWorker {
   /** The Worker's immutable id, which Access destinations name instead of its name. */
@@ -56,6 +71,8 @@ export interface Binding {
   name: string;
   /** Resource the binding points at: KV namespace id, D1 id, bucket, queue or service name. */
   target?: string;
+  /** R2 only: "default", "eu"… Missing on a binding stored by a version up to 1.1.6, which did not keep it. */
+  jurisdiction?: string;
 }
 
 export interface ScriptSettings {
@@ -126,6 +143,38 @@ export interface D1Query {
   runs: number;
 }
 
+/** A Cloudflare spending limit (`blocks`) or spending e-mail alert, for one product. */
+export interface SpendPolicy {
+  id: string;
+  /** workers or durable_objects. */
+  product: string;
+  blocks: boolean;
+  thresholdCents: number;
+  /** below_limit, limit_reached, no_current_period, or unavailable when Cloudflare gave none. */
+  status: string;
+  balanceCents: number | null;
+  periodEnd: string | null;
+}
+
+export interface D1IndexAdvice {
+  databaseId: string;
+  /** One CREATE INDEX statement, written by Cloudflare's model and not tested against the schema. */
+  sql: string;
+  high: boolean;
+  at: string;
+  /** Over the day the suggestion is based on. */
+  rowsRead: number;
+  runs: number;
+}
+
+export interface QueueActivity {
+  id: string;
+  /** Average number of messages waiting, per hour in which the queue was used. */
+  waiting: Record<string, number>;
+  /** Messages deleted in the last 24 hours after failing every retry, with no dead-letter queue to go to. */
+  lost: number;
+}
+
 export interface HourlyRow {
   script: string;
   hour: string;
@@ -133,7 +182,8 @@ export interface HourlyRow {
   errors: number;
   subrequests: number;
   cpuP99: number | null;
-  cpuTimeUs: number;
+  /** Null when the account was asked without it. */
+  cpuTimeUs: number | null;
   /** Median CPU time and wall time, ms; absent when the account's schema rejects these fields. */
   cpuP50?: number | null;
   wallP50?: number | null;
@@ -157,6 +207,8 @@ export interface ResourceOps {
   metrics?: Partial<Record<QuotaMetric, number>>;
   /** The operation split the richer queries return, kept per resource (D1 and KV). */
   split?: OpsSplit;
+  /** R2: the operations that say somebody uses the bucket. Missing when that is all of them. */
+  used?: number;
 }
 
 /** D1: rows read and written, read and write queries. KV: reads, writes, deletes, lists. */
@@ -252,6 +304,10 @@ const enc = encodeURIComponent;
 const ACCESS_PAGE = 500;
 const ACCESS_PAGES = 5;
 
+/** Accounts per request (Cloudflare gives at most 50), and requests at most: 500 accounts. */
+const ACCOUNT_PAGE = 50;
+const ACCOUNT_PAGES = 10;
+
 /** Cloudflare calls one Settings request may spend on Workers Builds, well inside the Free plan's 50. */
 const BUILD_SOURCE_CALLS = 30;
 
@@ -305,24 +361,34 @@ function toBuildSource(t: RawTrigger): BuildSource | null {
 export class CfClient {
   /** Subrequests made by this client in the current invocation. */
   calls = 0;
+  /** Datasets of which even the shortest window was cut off, so some of their rows are missing. */
+  readonly cutOff = new Set<string>();
+  /** Whether there are calls to spare for reading a window that was cut off again in two halves. */
+  maySplit = () => false;
 
   constructor(private readonly token: string, readonly accountId: string) {}
 
-  private static async request<T>(token: string, path: string): Promise<{ result: T; status: number; info?: { cursor?: string; total_pages?: number } }> {
-    const res = await fetch(`${API}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  private static async request<T>(token: string, path: string, extra: Record<string, string> = {}): Promise<{ result: T; status: number; info?: { cursor?: string; total_pages?: number } }> {
+    const res = await fetch(`${API}${path}`, { headers: { ...extra, Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS) });
     const body = (await res.json().catch(() => ({ success: false }))) as { success: boolean; result: T; result_info?: { cursor?: string; total_pages?: number }; errors?: { message: string }[] };
     if (!body.success) throw new CfApiError(body.errors?.[0]?.message ?? `GET ${path} failed (${res.status})`, res.status);
     return { result: body.result, status: res.status, info: body.result_info };
   }
 
-  /** Accounts the token can see (first page). */
-  static async accounts(token: string): Promise<{ id: string; name: string }[]> {
-    return (await CfClient.request<{ id: string; name: string }[]>(token, '/accounts?per_page=20')).result;
+  /** Accounts the token can see, page by page. `pages` limits how many are read. */
+  static async accounts(token: string, pages = ACCOUNT_PAGES): Promise<{ id: string; name: string }[]> {
+    const all: { id: string; name: string }[] = [];
+    for (let page = 1; page <= pages; page++) {
+      const { result, info } = await CfClient.request<{ id: string; name: string }[]>(token, `/accounts?per_page=${ACCOUNT_PAGE}&page=${page}`);
+      all.push(...result);
+      if (result.length < ACCOUNT_PAGE || page >= (info?.total_pages ?? Infinity)) break;
+    }
+    return all;
   }
 
   /** Finds the account the token belongs to (first one if several). */
   static async resolveAccountId(token: string): Promise<string> {
-    const list = await CfClient.accounts(token);
+    const list = await CfClient.accounts(token, 1);
     if (!list.length) throw new CfApiError('The token cannot see any account', 403);
     return list[0].id;
   }
@@ -332,9 +398,9 @@ export class CfClient {
     return (await CfClient.request<T>(this.token, path)).result;
   }
 
-  private async getPaged<T>(path: string) {
+  private async getPaged<T>(path: string, headers?: Record<string, string>) {
     this.calls++;
-    return CfClient.request<T>(this.token, path);
+    return CfClient.request<T>(this.token, path, headers);
   }
 
   async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
@@ -343,6 +409,7 @@ export class CfClient {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
     });
     const body = (await res.json().catch(() => ({}))) as { data?: T; errors?: { message: string }[] | null };
     if (body.errors?.length || !body.data) throw new CfApiError(body.errors?.[0]?.message ?? 'GraphQL query failed', res.status);
@@ -351,6 +418,33 @@ export class CfClient {
 
   private window(since: Date, until: Date) {
     return { account: this.accountId, since: since.toISOString(), until: until.toISOString() };
+  }
+
+  /** A list read page by page, at most `max` pages. `complete` is false when there was more. */
+  private async list<T>(path: string, size: number, max: number): Promise<{ items: T[]; complete: boolean }> {
+    const items: T[] = [];
+    for (let page = 1; page <= max; page++) {
+      const { result, info } = await this.getPaged<T[]>(`${path}${path.includes('?') ? '&' : '?'}per_page=${size}&page=${page}`);
+      items.push(...(result ?? []));
+      if ((result ?? []).length < size || page >= (info?.total_pages ?? Infinity)) return { items, complete: true };
+    }
+    return { items, complete: false };
+  }
+
+  /**
+   * Reads [since, until) in one go, or in halves when the answer was cut off at the row limit, and
+   * again until every part fits. Always split on the hour, so no hour is stored from half its rows.
+   */
+  private async inFull<T>(dataset: string, since: Date, until: Date, read: (from: Date, to: Date) => Promise<{ value: T; rows: number }>): Promise<T[]> {
+    const { value, rows } = await read(since, until);
+    if (rows < ROW_LIMIT) return [value];
+    const next = (Math.floor(since.getTime() / HOUR) + 1) * HOUR;
+    if (next >= until.getTime() || !this.maySplit()) {
+      this.cutOff.add(dataset);
+      return [value];
+    }
+    const middle = new Date(Math.max(next, Math.floor((since.getTime() + until.getTime()) / 2 / HOUR) * HOUR));
+    return [...(await this.inFull(dataset, since, middle, read)), ...(await this.inFull(dataset, middle, until, read))];
   }
 
   // ---- Token -------------------------------------------------------------
@@ -534,19 +628,91 @@ export class CfClient {
   }
 
   async customDomains(): Promise<InventoryItem[]> {
-    const r = await this.get<{ id: string; hostname: string; service: string }[]>(`/accounts/${this.accountId}/workers/domains`);
-    return r.map((d) => ({ kind: 'domain', id: d.id, name: d.hostname, script: d.service }));
+    const r = await this.get<{ id: string; hostname: string; service: string; enabled?: boolean; previews_enabled?: boolean }[]>(`/accounts/${this.accountId}/workers/domains`);
+    return r.map((d) => ({
+      kind: 'domain', id: d.id, name: d.hostname, script: d.service,
+      // Only what is unusual: previews on <name>.<hostname>, and a hostname that serves nothing else.
+      ...(d.previews_enabled || d.enabled === false ? { extra: { ...(d.previews_enabled ? { previews: true } : {}), ...(d.enabled === false ? { off: true } : {}) } } : {}),
+    }));
   }
 
-  /** The account's zones, up to 250. */
-  async listZones(): Promise<Zone[]> {
-    const out: Zone[] = [];
-    for (let page = 1; page <= 5; page++) {
-      const batch = await this.get<{ id: string; name: string }[]>(`/zones?account.id=${enc(this.accountId)}&per_page=50&page=${page}`);
-      out.push(...batch.map((z) => ({ id: z.id, name: z.name })));
-      if (batch.length < 50) break;
-    }
-    return out;
+  /**
+   * Spending limits and spending e-mail alerts, for Workers and for Durable Objects (Billing Read).
+   * UNVERIFIED on a live account: the shape is from Cloudflare's API schema. `state` can be missing.
+   * The address an alert goes to and the policy's name are left out on purpose: nothing needs them.
+   */
+  async spendPolicies(): Promise<SpendPolicy[]> {
+    type R = {
+      id: string; product_id: string; action: string; enabled?: boolean; threshold_cents?: number;
+      current_state?: { status?: string; balance_cents?: number | null; billing_period_end?: string | null } | null;
+    };
+    const r = await this.get<R[]>(`/accounts/${this.accountId}/billing/spend-policies`);
+    return r.filter((p) => p.enabled !== false && (p.threshold_cents ?? 0) > 0).map((p) => ({
+      id: p.id, product: p.product_id, blocks: p.action === 'usage_block', thresholdCents: p.threshold_cents!,
+      status: p.current_state?.status ?? 'unavailable', balanceCents: p.current_state?.balance_cents ?? null, periodEnd: p.current_state?.billing_period_end ?? null,
+    }));
+  }
+
+  /** Indexes D1 suggests from recent queries, the most useful first. Empty when the account switched them off. */
+  async d1IndexAdvice(): Promise<D1IndexAdvice[]> {
+    type R = {
+      recommendations?: { items?: {
+        database_id: string; generated_at?: string; priority?: string; suggestions?: { kind?: string; sql?: string }[];
+        impacted_queries?: { metrics?: { execution_count?: number; total_rows_read?: number } }[];
+      }[] };
+    };
+    const r = await this.get<R>(`/accounts/${this.accountId}/d1/insights/recommendations?limit=20`);
+    const sum = (list: (number | undefined)[]) => list.reduce<number>((n, v) => n + (v ?? 0), 0);
+    return (r.recommendations?.items ?? []).flatMap((i) => (i.suggestions ?? []).filter((s) => s.kind === 'index_creation' && s.sql).map((s) => ({
+      databaseId: i.database_id, sql: s.sql!, high: i.priority === 'high', at: i.generated_at ?? '',
+      rowsRead: sum((i.impacted_queries ?? []).map((q) => q.metrics?.total_rows_read)), runs: sum((i.impacted_queries ?? []).map((q) => q.metrics?.execution_count)),
+    })));
+  }
+
+  /**
+   * Per queue: messages waiting, by the hour over the last hours, and messages deleted in the last day
+   * after failing every retry. Checked against a live account on 2026-12-23: the backlog dataset is
+   * queueBacklogAdaptiveGroups (Cloudflare's docs also call it queuesBacklogAdaptiveGroups), its ID is
+   * queueId, and a queue has rows only for hours in which something happened in it.
+   */
+  async queueActivity(now: Date): Promise<QueueActivity[]> {
+    type R = { viewer: { accounts: {
+      backlog: { avg: { messages: number }; dimensions: { queueId: string; datetimeHour: string } }[];
+      ended: { count: number; dimensions: { queueId: string; actionType: string; outcome: string } }[];
+    }[] } };
+    const data = await this.graphql<R>(
+      `query($account: string!, $recent: Time!, $day: Time!, $until: Time!) {
+        viewer { accounts(filter: { accountTag: $account }) {
+          backlog: queueBacklogAdaptiveGroups(limit: ${ROW_LIMIT}, filter: { datetime_geq: $recent, datetime_lt: $until }) {
+            avg { messages }
+            dimensions { queueId datetimeHour }
+          }
+          ended: queueMessageOperationsAdaptiveGroups(limit: ${ROW_LIMIT}, filter: { datetime_geq: $day, datetime_lt: $until }) {
+            count
+            dimensions { queueId actionType outcome }
+          }
+        } }
+      }`,
+      { account: this.accountId, recent: new Date(Math.floor(now.getTime() / HOUR) * HOUR - 4 * HOUR).toISOString(), day: new Date(now.getTime() - 24 * HOUR).toISOString(), until: now.toISOString() },
+    );
+    const acc = data.viewer.accounts[0];
+    const out = new Map<string, QueueActivity>();
+    const of = (id: string) => out.get(id) ?? out.set(id, { id, waiting: {}, lost: 0 }).get(id)!;
+    for (const r of acc?.backlog ?? []) of(r.dimensions.queueId).waiting[r.dimensions.datetimeHour] = r.avg.messages;
+    for (const r of acc?.ended ?? []) if (r.dimensions.actionType === 'DeleteMessage' && r.dimensions.outcome === 'fail') of(r.dimensions.queueId).lost += r.count;
+    return [...out.values()];
+  }
+
+  /** What waits in one queue right now. The hourly rows above say nothing about a queue nobody touches. */
+  async queueBacklog(id: string): Promise<{ messages: number; oldest: string | null }> {
+    const r = await this.get<{ backlog_count?: number; oldest_message_timestamp_ms?: number }>(`/accounts/${this.accountId}/queues/${enc(id)}/metrics`);
+    return { messages: r.backlog_count ?? 0, oldest: r.oldest_message_timestamp_ms ? new Date(r.oldest_message_timestamp_ms).toISOString() : null };
+  }
+
+  /** The account's zones, 50 per page. */
+  async listZones(maxPages = 5): Promise<{ zones: Zone[]; complete: boolean }> {
+    const { items, complete } = await this.list<{ id: string; name: string }>(`/zones?account.id=${enc(this.accountId)}`, 50, maxPages);
+    return { zones: items.map((z) => ({ id: z.id, name: z.name })), complete };
   }
 
   async zoneRoutes(zone: Zone): Promise<InventoryItem[]> {
@@ -572,35 +738,31 @@ export class CfClient {
       .filter((r) => r.target.endsWith('.workers.dev') || r.target.endsWith('.pages.dev'));
   }
 
-  /** Pages projects with their latest deployment (Pages Read). */
-  async pagesProjects(): Promise<PagesProject[]> {
+  /** Pages projects with their latest deployment (Pages Read), ten per call. */
+  async pagesProjects(maxPages = 10): Promise<{ projects: PagesProject[]; complete: boolean }> {
     type R = {
       name: string; subdomain?: string; domains?: string[]; production_script_name?: string; uses_functions?: boolean;
       latest_deployment?: { id: string; created_on: string; environment?: string; latest_stage?: { name?: string; status?: string }; deployment_trigger?: { metadata?: { branch?: string } } } | null;
     };
-    const out: PagesProject[] = [];
-    for (let page = 1; page <= 3; page++) {
-      const batch = await this.get<R[]>(`/accounts/${this.accountId}/pages/projects?per_page=10&page=${page}`);
-      out.push(...batch.map((p) => ({
-        name: p.name,
-        subdomain: p.subdomain ?? null,
-        domains: p.domains ?? [],
-        productionScript: p.production_script_name ?? null,
-        usesFunctions: p.uses_functions === true,
-        latest: p.latest_deployment
-          ? {
-              id: p.latest_deployment.id,
-              createdOn: p.latest_deployment.created_on,
-              status: p.latest_deployment.latest_stage?.status ?? '',
-              stage: p.latest_deployment.latest_stage?.name ?? '',
-              environment: p.latest_deployment.environment ?? '',
-              branch: p.latest_deployment.deployment_trigger?.metadata?.branch ?? null,
-            }
-          : null,
-      })));
-      if (batch.length < 10) break;
-    }
-    return out;
+    const { items, complete } = await this.list<R>(`/accounts/${this.accountId}/pages/projects`, PAGES_PER_PAGE, maxPages);
+    const projects = items.map((p) => ({
+      name: p.name,
+      subdomain: p.subdomain ?? null,
+      domains: p.domains ?? [],
+      productionScript: p.production_script_name ?? null,
+      usesFunctions: p.uses_functions === true,
+      latest: p.latest_deployment
+        ? {
+            id: p.latest_deployment.id,
+            createdOn: p.latest_deployment.created_on,
+            status: p.latest_deployment.latest_stage?.status ?? '',
+            stage: p.latest_deployment.latest_stage?.name ?? '',
+            environment: p.latest_deployment.environment ?? '',
+            branch: p.latest_deployment.deployment_trigger?.metadata?.branch ?? null,
+          }
+        : null,
+    }));
+    return { projects, complete };
   }
 
   /** Audit Logs v2 since a time, oldest first, without "view" actions. Returns a cursor when there is more. */
@@ -650,37 +812,84 @@ export class CfClient {
     }));
   }
 
-  async storage(): Promise<{ items: InventoryItem[]; failed: string[] }> {
+  /** Buckets come with a cursor, not with page numbers, and only 20 at a time unless asked for more. */
+  private async bucketsIn(jurisdiction: string | null): Promise<{ items: { name: string }[]; complete: boolean }> {
+    const items: { name: string }[] = [];
+    let cursor = '';
+    for (let page = 1; page <= STORAGE_PAGES; page++) {
+      const { result, info } = await this.getPaged<{ buckets?: { name: string }[] }>(`/accounts/${this.accountId}/r2/buckets?per_page=1000${cursor && `&cursor=${enc(cursor)}`}`, jurisdiction ? { 'cf-r2-jurisdiction': jurisdiction } : undefined);
+      items.push(...(result.buckets ?? []));
+      const next = info?.cursor ?? '';
+      if (!next || next === cursor || !result.buckets?.length) return { items, complete: true };
+      cursor = next;
+    }
+    return { items, complete: false };
+  }
+
+  /**
+   * Every bucket. The plain list leaves out those in a jurisdiction, which are asked for one
+   * jurisdiction at a time: always the EU, and the others when `known` says the account uses them.
+   * A known one that cannot be read fails the whole list, so its buckets are not taken for deleted.
+   */
+  private async buckets(known: ReadonlySet<string>): Promise<{ items: { id: string; name: string }[]; complete: boolean }> {
+    const lists = await Promise.all([null, ...new Set(['eu', ...known])].map(async (j) => {
+      const r = await this.bucketsIn(j).catch((e) => {
+        if (!j || known.has(j)) throw e;
+        return { items: [], complete: true };
+      });
+      return { complete: r.complete, items: r.items.map((b) => ({ id: bucketId(b.name, j), name: b.name })) };
+    }));
+    return { items: lists.flatMap((l) => l.items), complete: lists.every((l) => l.complete) };
+  }
+
+  /**
+   * Every storage list. `partial` names those longer than this reads: what is missing there still
+   * exists. `jurisdictions` are those the account is known to hold R2 buckets in.
+   */
+  async storage(jurisdictions: ReadonlySet<string> = new Set()): Promise<{ items: InventoryItem[]; failed: string[]; partial: string[] }> {
     const items: InventoryItem[] = [];
     const failed: string[] = [];
+    const partial: string[] = [];
     const a = `/accounts/${this.accountId}`;
-    const tries: [string, () => Promise<InventoryItem[]>][] = [
-      ['KV', async () => (await this.get<{ id: string; title: string }[]>(`${a}/storage/kv/namespaces?per_page=100`)).map((n) => ({ kind: 'kv', id: n.id, name: n.title, script: null }))],
-      ['D1', async () => (await this.get<{ uuid: string; name: string }[]>(`${a}/d1/database?per_page=100`)).map((d) => ({ kind: 'd1', id: d.uuid, name: d.name, script: null }))],
-      ['R2', async () => ((await this.get<{ buckets?: { name: string }[] }>(`${a}/r2/buckets`)).buckets ?? []).map((b) => ({ kind: 'r2', id: b.name, name: b.name, script: null }))],
+    const tries: [string, () => Promise<{ items: InventoryItem[]; complete: boolean }>][] = [
+      ['KV', async () => {
+        const r = await this.list<{ id: string; title: string }>(`${a}/storage/kv/namespaces`, 1000, STORAGE_PAGES);
+        return { ...r, items: r.items.map((n) => ({ kind: 'kv', id: n.id, name: n.title, script: null })) };
+      }],
+      ['D1', async () => {
+        const r = await this.list<{ uuid: string; name: string }>(`${a}/d1/database`, 1000, STORAGE_PAGES);
+        return { ...r, items: r.items.map((d) => ({ kind: 'd1', id: d.uuid, name: d.name, script: null })) };
+      }],
+      ['R2', async () => {
+        const r = await this.buckets(jurisdictions);
+        return { ...r, items: r.items.map((b) => ({ kind: 'r2', ...b, script: null })) };
+      }],
       ['Queues', async () => {
         // Queues are used without a binding too: by a consumer Worker, or as another queue's dead-letter queue.
-        type Q = { queue_id: string; queue_name: string; producers?: unknown[]; producers_total_count?: number; consumers?: { dead_letter_queue?: string }[]; consumers_total_count?: number };
-        const queues = await this.get<Q[]>(`${a}/queues`);
+        type Q = { queue_id: string; queue_name: string; producers?: unknown[]; producers_total_count?: number; consumers?: { dead_letter_queue?: string }[]; consumers_total_count?: number; settings?: { message_retention_period?: number } };
+        const { items: queues, complete } = await this.list<Q>(`${a}/queues`, 100, STORAGE_PAGES);
         const deadLetter = new Set(queues.flatMap((q) => (q.consumers ?? []).map((c) => c.dead_letter_queue).filter(Boolean)));
-        return queues.map((q) => ({
+        return { complete, items: queues.map((q) => ({
           kind: 'queues' as const, id: q.queue_id, name: q.queue_name, script: null,
           extra: {
             inUse: Math.max(q.producers?.length ?? 0, q.producers_total_count ?? 0) > 0
               || Math.max(q.consumers?.length ?? 0, q.consumers_total_count ?? 0) > 0
               || deadLetter.has(q.queue_name),
+            ...(deadLetter.has(q.queue_name) ? { deadLetter: true } : {}),
+            ...(Math.max(q.consumers?.length ?? 0, q.consumers_total_count ?? 0) > 0 ? { consumed: true } : {}),
+            ...(q.settings?.message_retention_period ? { retention: q.settings.message_retention_period } : {}),
           },
-        }));
+        })) };
       }],
     ];
-    for (const [label, run] of tries) {
-      try {
-        items.push(...(await run()));
-      } catch {
-        failed.push(label);
-      }
-    }
-    return { items, failed };
+    const read = await Promise.all(tries.map(([, run]) => run().catch(() => null)));
+    tries.forEach(([label], i) => {
+      const r = read[i];
+      if (!r) return void failed.push(label);
+      items.push(...r.items);
+      if (!r.complete) partial.push(label);
+    });
+    return { items, failed, partial };
   }
 
   /**
@@ -740,8 +949,11 @@ export class CfClient {
         ${HOURLY_FIELDS('workersInvocationsAdaptive', withCpuSum)}
       } }
     }`;
-    const data = await this.graphql<{ viewer: { accounts: Record<string, InvocationRow[]>[] } }>(query, this.window(since, until));
-    return readHourly(data.viewer.accounts[0]?.workersInvocationsAdaptive ?? []);
+    return (await this.inFull('Requests', since, until, async (from, to) => {
+      const data = await this.graphql<{ viewer: { accounts: Record<string, InvocationRow[]>[] } }>(query, this.window(from, to));
+      const rows = data.viewer.accounts[0]?.workersInvocationsAdaptive ?? [];
+      return { value: readHourly(rows), rows: rows.length };
+    })).flat();
   }
 
   /** Invocations that hit the CPU, memory or resource limit, per Worker per hour. */
@@ -751,8 +963,11 @@ export class CfClient {
         ${EXCEEDED_FIELDS('workersInvocationsAdaptive')}
       } }
     }`;
-    const data = await this.graphql<{ viewer: { accounts: Record<string, ExceededGql[]>[] } }>(query, this.window(since, until));
-    return readExceeded(data.viewer.accounts[0]?.workersInvocationsAdaptive ?? []);
+    return (await this.inFull('Limit outcomes', since, until, async (from, to) => {
+      const data = await this.graphql<{ viewer: { accounts: Record<string, ExceededGql[]>[] } }>(query, this.window(from, to));
+      const rows = data.viewer.accounts[0]?.workersInvocationsAdaptive ?? [];
+      return { value: readExceeded(rows), rows: rows.length };
+    })).flat();
   }
 
   /**
@@ -766,10 +981,16 @@ export class CfClient {
         ${EXCEEDED_FIELDS('limits: workersInvocationsAdaptive')}
       } }
     }`;
-    const data = await this.graphql<{ viewer: { accounts: Record<string, unknown[]>[] } }>(query, this.window(since, until));
-    const acc = data.viewer.accounts[0] ?? {};
-    if (!Array.isArray(acc.totals) || !Array.isArray(acc.limits)) throw new CfApiError('Combined invocations query returned no data', 200);
-    return { hourly: readHourly(acc.totals as InvocationRow[]), exceeded: readExceeded(acc.limits as ExceededGql[]) };
+    const parts = await this.inFull('Requests', since, until, async (from, to) => {
+      const data = await this.graphql<{ viewer: { accounts: Record<string, unknown[]>[] } }>(query, this.window(from, to));
+      const acc = data.viewer.accounts[0] ?? {};
+      if (!Array.isArray(acc.totals) || !Array.isArray(acc.limits)) throw new CfApiError('Combined invocations query returned no data', 200);
+      return {
+        value: { hourly: readHourly(acc.totals as InvocationRow[]), exceeded: readExceeded(acc.limits as ExceededGql[]) },
+        rows: Math.max(acc.totals.length, acc.limits.length),
+      };
+    });
+    return { hourly: parts.flatMap((p) => p.hourly), exceeded: parts.flatMap((p) => p.exceeded) };
   }
 
   /**
@@ -798,63 +1019,111 @@ export class CfClient {
    * rows carry. Each kind is tried in its richer form first (D1 rows, KV operations by type) and
    * falls back to the plain count; `simple` lists kinds whose richer form the account rejected.
    * With `merge`, every kind goes into one request (aliased fields), one subrequest instead of up
-   * to five; if the account rejects that, the kinds are read one by one as before.
+   * to five; if the account rejects that, the kinds are read one by one as before. Each kind has its
+   * own start: one that could not be read last time goes further back.
+   * `failed` are the kinds not read; `refused` those of them the account does not have at all.
+   * `intervals` says per kind and hour how rough the answer is (see estimates.ts). Cloudflare does not
+   * document that field: on a live account on 2026-12-26, all kinds had it but R2. `unsaid` are the kinds that
+   * refused a query with it, and `silent` those that did before, which are asked without.
    */
   async resourceOps(
-    since: Date, until: Date, kinds: ResourceOps['kind'][], simple: Set<string> = new Set(), merge = false,
-  ): Promise<{ rows: ResourceOps[]; failed: string[]; downgraded: string[]; merged: boolean | null }> {
+    since: Date | ((kind: ResourceOps['kind']) => Date), until: Date, kinds: ResourceOps['kind'][], simple: Set<string> = new Set(), merge = false, silent: Set<string> = new Set(),
+  ): Promise<{ rows: ResourceOps[]; failed: string[]; refused: string[]; downgraded: string[]; unsaid: string[]; intervals: Record<string, Record<string, number>>; merged: boolean | null }> {
     const rows: ResourceOps[] = [];
     const failed: string[] = [];
+    const refused: string[] = [];
     const downgraded: string[] = [];
-    const variables = this.window(since, until);
-    const field = (spec: OpsSpec, alias?: string) => `${alias ? `${alias}: ` : ''}${spec.dataset}(limit: 10000, filter: { datetime_geq: $since, datetime_lt: $until }) {
+    const unsaid: string[] = [];
+    const intervals: Record<string, Record<string, number>> = {};
+    /** The rows of an answer by resource and hour, with the roughest interval of each hour set down. */
+    const take = (kind: ResourceOps['kind'], spec: OpsSpec, idDim: string, data: OpsRow[]) => {
+      const hours = (intervals[kind] ??= {});
+      for (const r of data) {
+        const n = r.avg?.sampleInterval;
+        if (n != null) hours[r.dimensions.datetimeHour] = Math.max(hours[r.dimensions.datetimeHour] ?? 1, n);
+      }
+      return mergeOps(kind, spec, idDim, data);
+    };
+    const from = typeof since === 'function' ? since : () => since;
+    const field = (kind: ResourceOps['kind'], spec: OpsSpec, exact: boolean, alias?: string) => `${alias ? `${alias}: ` : ''}${spec.dataset}(limit: ${ROW_LIMIT}, filter: { datetime_geq: $since_${kind}, datetime_lt: $until }) {
             dimensions { ${spec.dims} }
-            ${spec.fields}
+            ${spec.fields}${exact ? '\n            avg { sampleInterval }' : ''}
           }`;
-    const wrap = (body: string) => `query($account: string!, $since: Time!, $until: Time!) {
+    const ask = (starts: [ResourceOps['kind'], Date][], to: Date, body: string) => this.graphql<{ viewer: { accounts: Record<string, OpsRow[]>[] } }>(
+      `query($account: string!, ${starts.map(([k]) => `$since_${k}: Time!, `).join('')}$until: Time!) {
         viewer { accounts(filter: { accountTag: $account }) {
           ${body}
         } }
-      }`;
+      }`,
+      { account: this.accountId, ...Object.fromEntries(starts.map(([k, d]) => [`since_${k}`, d.toISOString()])), until: to.toISOString() },
+    );
     const specOf = (kind: ResourceOps['kind']) => {
       const sp = OPS_SPECS[kind];
       return sp.rich && !simple.has(kind) ? { spec: sp.rich, idDim: sp.idDim } : { spec: sp.plain, idDim: sp.plain.dims.split(' ')[0] };
     };
     let merged: boolean | null = null;
+    let alone = kinds;
     if (merge && kinds.length > 1) {
       try {
-        const data = await this.graphql<{ viewer: { accounts: Record<string, OpsRow[]>[] } }>(wrap(kinds.map((k) => field(specOf(k).spec, `ops_${k}`)).join('\n          ')), variables);
+        const data = await ask(kinds.map((k) => [k, from(k)]), until, kinds.map((k) => field(k, specOf(k).spec, !silent.has(k), `ops_${k}`)).join('\n          '));
         const acc = data.viewer.accounts[0] ?? {};
         for (const k of kinds) {
           const { spec, idDim } = specOf(k);
-          rows.push(...mergeOps(k, spec, idDim, acc[`ops_${k}`] ?? []));
+          if ((acc[`ops_${k}`] ?? []).length < ROW_LIMIT) rows.push(...take(k, spec, idDim, acc[`ops_${k}`] ?? []));
         }
-        return { rows, failed, downgraded, merged: true };
-      } catch {
-        merged = false; // read them one by one below
+        merged = true;
+        // One that was cut off is read again on its own, in as many parts as it takes.
+        alone = kinds.filter((k) => (acc[`ops_${k}`] ?? []).length >= ROW_LIMIT);
+      } catch (e) {
+        // Read one by one below. After an outage the next scan combines them again.
+        merged = isTransient(e) ? null : false;
       }
     }
-    for (const kind of kinds) {
+    for (const kind of alone) {
       const sp = OPS_SPECS[kind];
-      const run = async (spec: OpsSpec, idDim: string) => {
-        const data = await this.graphql<{ viewer: { accounts: Record<string, OpsRow[]>[] } }>(wrap(field(spec)), variables);
-        rows.push(...mergeOps(kind, spec, idDim, data.viewer.accounts[0]?.[spec.dataset] ?? []));
+      const run = async (spec: OpsSpec, idDim: string, exact: boolean) => {
+        const parts = await this.inFull(`${kind.toUpperCase()} operations`, from(kind), until, async (a, b) => {
+          const data = await ask([[kind, a]], b, field(kind, spec, exact));
+          const got = data.viewer.accounts[0]?.[spec.dataset] ?? [];
+          return { value: take(kind, spec, idDim, got), rows: got.length };
+        });
+        rows.push(...parts.flat());
+      };
+      /**
+       * One form of the query, once more without the interval when that is what was refused. A refusal
+       * that does not say why costs no request here: the next form, or the next day, goes without it.
+       */
+      const attempt = async (spec: OpsSpec, idDim: string) => {
+        if (silent.has(kind) || unsaid.includes(kind)) return run(spec, idDim, false);
+        try {
+          await run(spec, idDim, true);
+        } catch (e) {
+          if (isTransient(e)) throw e;
+          unsaid.push(kind);
+          // R2 has no averages at all, so there it is `unknown field "avg"`.
+          if (!/\b(avg|sampleInterval)\b/.test((e as Error).message)) throw e;
+          await run(spec, idDim, false);
+        }
       };
       try {
         if (sp.rich && !simple.has(kind)) {
           try {
-            await run(sp.rich, sp.idDim);
+            await attempt(sp.rich, sp.idDim);
             continue;
-          } catch {
+          } catch (e) {
+            // The plain form has no rows read or written: after an outage it would store their hours
+            // without them. The next scan reads this window again instead.
+            if (isTransient(e)) throw e;
             downgraded.push(kind);
           }
         }
-        await run(sp.plain, sp.plain.dims.split(' ')[0]);
-      } catch {
+        await attempt(sp.plain, sp.plain.dims.split(' ')[0]);
+      } catch (e) {
         failed.push(kind);
+        if (!isTransient(e)) refused.push(kind);
       }
     }
-    return { rows, failed, downgraded, merged };
+    return { rows, failed, refused, downgraded, unsaid, intervals, merged };
   }
 
   /**
@@ -973,12 +1242,19 @@ export class CfClient {
 
 }
 
-type OpsRow = { dimensions: Record<string, string>; sum?: Record<string, number>; count?: number };
-type OpsSpec = { dataset: string; dims: string; fields: string; read: (r: OpsRow) => { ops: number; metrics?: ResourceOps['metrics']; split?: OpsSplit } };
+type OpsRow = { dimensions: Record<string, string>; sum?: Record<string, number>; count?: number; avg?: { sampleInterval?: number } };
+type OpsSpec = { dataset: string; dims: string; fields: string; read: (r: OpsRow) => { ops: number; metrics?: ResourceOps['metrics']; split?: OpsSplit; used?: number } };
 const opsSum = (r: OpsRow, k: string) => r.sum?.[k] ?? 0;
 const KV_ACTIONS: Record<string, [QuotaMetric, keyof OpsSplit]> = {
   read: ['kv.read', 'reads'], write: ['kv.write', 'writes'], delete: ['kv.delete', 'deletes'], list: ['kv.list', 'lists'],
 };
+/**
+ * R2 operations that look at a bucket and not at what is in it. A deploy sends HeadBucket for every
+ * bucket a Worker binds, and the dashboard reads the settings of the one it shows: nobody used it then.
+ * By pattern, because Cloudflare's list of operations lacks some that a live account had, such as
+ * GetBucketSippyConfiguration and ReportUsageSummary (it has UsageSummary).
+ */
+const R2_LOOKS = /^(HeadBucket|ListBuckets|(Report)?UsageSummary|GetBucket\w*)$/;
 const OPS_SPECS: Record<ResourceOps['kind'], { rich?: OpsSpec; plain: OpsSpec; idDim: string }> = {
   d1: {
     idDim: 'databaseId',
@@ -1001,30 +1277,36 @@ const OPS_SPECS: Record<ResourceOps['kind'], { rich?: OpsSpec; plain: OpsSpec; i
       } },
     plain: { dataset: 'kvOperationsAdaptiveGroups', dims: 'namespaceId datetimeHour', fields: 'sum { requests }', read: (r) => ({ ops: opsSum(r, 'requests') }) },
   },
-  r2: { idDim: 'bucketName', plain: { dataset: 'r2OperationsAdaptiveGroups', dims: 'bucketName datetimeHour', fields: 'sum { requests }', read: (r) => ({ ops: opsSum(r, 'requests') }) } },
+  r2: {
+    idDim: 'bucketName',
+    rich: { dataset: 'r2OperationsAdaptiveGroups', dims: 'bucketName datetimeHour actionType', fields: 'sum { requests }',
+      read: (r) => ({ ops: opsSum(r, 'requests'), used: R2_LOOKS.test(r.dimensions.actionType) ? 0 : opsSum(r, 'requests') }) },
+    plain: { dataset: 'r2OperationsAdaptiveGroups', dims: 'bucketName datetimeHour', fields: 'sum { requests }', read: (r) => ({ ops: opsSum(r, 'requests') }) },
+  },
   do: {
     idDim: 'scriptName',
     plain: { dataset: 'durableObjectsInvocationsAdaptiveGroups', dims: 'scriptName datetimeHour', fields: 'sum { requests }',
       read: (r) => ({ ops: opsSum(r, 'requests'), metrics: { 'do.requests': opsSum(r, 'requests') } }) },
   },
   queues: {
-    idDim: 'queueID',
-    // Field names from the Queues metrics docs: queueID and billableOperations.
-    rich: { dataset: 'queueMessageOperationsAdaptiveGroups', dims: 'queueID datetimeHour', fields: 'sum { billableOperations }',
+    idDim: 'queueId',
+    // Checked against a live account on 2026-12-23: the docs' table says queueID, which the API refuses.
+    rich: { dataset: 'queueMessageOperationsAdaptiveGroups', dims: 'queueId datetimeHour', fields: 'sum { billableOperations }',
       read: (r) => ({ ops: opsSum(r, 'billableOperations'), metrics: { 'queues.ops': opsSum(r, 'billableOperations') } }) },
     plain: { dataset: 'queueMessageOperationsAdaptiveGroups', dims: 'queueId datetimeHour', fields: 'count', read: (r) => ({ ops: r.count ?? 0, metrics: { 'queues.ops': r.count ?? 0 } }) },
   },
 };
 
-/** One row per resource and hour: KV comes back once per action type and is added up here. */
+/** One row per resource and hour: KV and R2 come back once per action type and are added up here. */
 function mergeOps(kind: ResourceOps['kind'], spec: OpsSpec, idDim: string, data: OpsRow[]): ResourceOps[] {
   const merged = new Map<string, ResourceOps>();
   for (const r of data) {
-    const resource = r.dimensions[idDim] ?? r.dimensions[idDim.replace('ID', 'Id')];
+    const resource = r.dimensions[idDim];
     const key = `${resource}|${r.dimensions.datetimeHour}`;
     const v = spec.read(r);
     const row = merged.get(key) ?? { kind, resource, hour: r.dimensions.datetimeHour, ops: 0, metrics: {} };
     row.ops += v.ops;
+    if (v.used != null) row.used = (row.used ?? 0) + v.used;
     for (const [m, n] of Object.entries(v.metrics ?? {})) row.metrics![m as QuotaMetric] = (row.metrics![m as QuotaMetric] ?? 0) + (n ?? 0);
     if (v.split) {
       row.split ??= {};
@@ -1042,13 +1324,13 @@ type InvocationRow = {
 };
 type ExceededGql = { dimensions: { scriptName: string; datetimeHour: string; status?: string }; sum: { requests: number } };
 
-const HOURLY_FIELDS = (field: string, withCpuSum: boolean, extras = false) => `${field}(limit: 10000, filter: { datetime_geq: $since, datetime_lt: $until }) {
+const HOURLY_FIELDS = (field: string, withCpuSum: boolean, extras = false) => `${field}(limit: ${ROW_LIMIT}, filter: { datetime_geq: $since, datetime_lt: $until }) {
           dimensions { scriptName datetimeHour }
           sum { requests errors subrequests${withCpuSum ? ' cpuTimeUs' : ''} }
           quantiles { cpuTimeP99${extras ? ' cpuTimeP50 wallTimeP50 wallTimeP99' : ''} }
         }`;
 
-const EXCEEDED_FIELDS = (field: string) => `${field}(limit: 10000, filter: {
+const EXCEEDED_FIELDS = (field: string) => `${field}(limit: ${ROW_LIMIT}, filter: {
           datetime_geq: $since, datetime_lt: $until,
           status_in: ["exceededCpu", "exceededMemory", "exceededResources"]
         }) {
@@ -1065,7 +1347,7 @@ function readHourly(rows: InvocationRow[]): HourlyRow[] {
     subrequests: r.sum.subrequests,
     // cpuTime is reported in microseconds.
     cpuP99: r.quantiles.cpuTimeP99 == null ? null : r.quantiles.cpuTimeP99 / 1000,
-    cpuTimeUs: r.sum.cpuTimeUs ?? 0,
+    cpuTimeUs: r.sum.cpuTimeUs ?? null,
     // Quantiles are reported in microseconds.
     ...('cpuTimeP50' in r.quantiles ? {
       cpuP50: r.quantiles.cpuTimeP50 == null ? null : r.quantiles.cpuTimeP50 / 1000,
@@ -1114,5 +1396,6 @@ export function toBinding(b: Record<string, unknown>): Binding {
     : type === 'service' ? b.service
     : type === 'durable_object_namespace' ? (b.script_name ?? undefined)
     : undefined;
-  return target ? { type, name, target: String(target) } : { type, name };
+  if (!target) return { type, name };
+  return { type, name, target: String(target), ...(type === 'r2_bucket' ? { jurisdiction: String(b.jurisdiction || 'default') } : {}) };
 }

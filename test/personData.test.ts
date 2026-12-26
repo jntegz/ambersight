@@ -9,7 +9,7 @@ import { login } from '../src/worker/auth';
 import { setSettings } from '../src/worker/db';
 import type { Env } from '../src/worker/env';
 import worker, { usageBuffer } from '../src/worker/index';
-import { confirmationValid, cursorValid, MAX_ROWS_PER_STEP, personMatcher, personRequest, scrubJson, type PersonRequest } from '../src/worker/personData';
+import { confirmationValid, cursorValid, MAX_ROWS_PER_STEP, personMatcher, personRequest, scrubJson, stepKey, type PersonRequest } from '../src/worker/personData';
 import { createToken } from '../src/worker/tokens';
 import { createD1 } from './d1';
 
@@ -33,6 +33,8 @@ async function session(env: Env) {
   if (!r.ok) throw new Error(r.error);
   return r.cookie.split(';')[0];
 }
+/** What the steps of this session are signed with. */
+const keyOf = async (env: Env, cookie: string) => stepKey((await env.DB.prepare('SELECT cred FROM sessions LIMIT 1').first<{ cred: string }>())!.cred, cookie.split('=')[1]);
 
 const post = (env: Env, path: string, body: unknown, headers: Record<string, string>) => worker.fetch(new Request(`${ORIGIN}${path}`, {
   method: 'POST', body: JSON.stringify(body), headers: { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '1.1.1.1', ...headers },
@@ -402,6 +404,21 @@ describe('the removal', () => {
     expect((await one<{ n: number }>(env, `SELECT COUNT(*) AS n FROM deployments WHERE author = '[removed]'`))!.n).toBe(MAX_ROWS_PER_STEP * 2);
   });
 
+  it('refuses a removal cursor signed with nothing but the session cookie', async () => {
+    const env = newEnv();
+    const cookie = await session(env);
+    await deployment(env, 'd1', ANN);
+    const enc = new TextEncoder();
+    const expires = Date.now() + 10 * 60_000;
+    const key = await crypto.subtle.importKey('raw', enc.encode(cookie.split('=')[1]), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const signed = await crypto.subtle.sign('HMAC', key, enc.encode(`ambersight-personal-data-cursor:remove:0.0:${expires}:${ANN}`));
+    const mac = [...new Uint8Array(signed)].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+    const res = await post(env, '/api/personal-data/remove', { identifier: ANN, cursor: `0.0.${expires}.${mac}` }, { Cookie: cookie });
+    expect(res.status).toBe(400);
+    expect((await one<{ author: string }>(env, `SELECT author FROM deployments WHERE id = 'd1'`))!.author).toBe(ANN);
+  });
+
   it('keeps a preview cursor from standing in for the passphrase, and lets a cursor expire', async () => {
     const env = newEnv();
     const cookie = await session(env);
@@ -412,7 +429,7 @@ describe('the removal', () => {
 
     const { last } = await preview(env, cookie, ANN);
     const step = await stepOf(await removeStep(env, cookie, ANN, last.confirmation!));
-    const id = cookie.split('=')[1];
+    const id = await keyOf(env, cookie);
     const req = personRequest({ identifier: ANN, cursor: step.cursor }) as PersonRequest;
     expect(await cursorValid(id, 'remove', req)).toBe(true);
     expect(await cursorValid(id, 'preview', req)).toBe(false);
@@ -476,8 +493,9 @@ describe('the removal', () => {
     expect((await removeStep(env, await session(env), ANN, last.confirmation!)).status).toBe(400);
     expect((await one<{ author: string }>(env, `SELECT author FROM deployments WHERE id = 'd1'`))!.author).toBe(ANN);
     const later = Date.now() + 3 * 3_600_000;
-    expect(await confirmationValid(cookie.split('=')[1], ANN, last.confirmation, later)).toBe(false);
-    expect(await confirmationValid(cookie.split('=')[1], ANN.toUpperCase(), last.confirmation)).toBe(true);
+    const key = await keyOf(env, cookie);
+    expect(await confirmationValid(key, ANN, last.confirmation, later)).toBe(false);
+    expect(await confirmationValid(key, ANN.toUpperCase(), last.confirmation)).toBe(true);
   });
 
   it('refuses API tokens and other origins', async () => {

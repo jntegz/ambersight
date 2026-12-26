@@ -57,6 +57,14 @@
     const q = query.trim().toLowerCase();
     return (list ?? []).filter((f) => !q || f.script.toLowerCase().includes(q) || f.message.toLowerCase().includes(q) || `${f.module}:${f.code}`.includes(q));
   });
+  // Rows are heavy (history, evidence, fix), so a long list is drawn a page at a time. Copying and
+  // restoring always take all of it.
+  const PAGE = 100;
+  let upTo = $state(PAGE);
+  $effect(() => {
+    void status; void account; void query;
+    upTo = PAGE;
+  });
   let busy = $state(false);
   async function restoreAll() {
     busy = true;
@@ -99,11 +107,14 @@
     <div class="card empty"><span class="empty-icon"><Icon name="healthy" size={24} /></span><p>{query ? 'No finding matches the search.' : TABS.find((t) => t.id === status)!.empty}</p></div>
   {:else}
     <ul class="card list">
-      {#each shown as f (f.id)}
+      {#each shown.slice(0, upTo) as f (f.id)}
         <FindingRow finding={f} compact={status === 'resolved'}
           onAcknowledge={(id) => act(api.acknowledge(id))} onSnooze={(id, d) => act(api.snooze(id, d))} onRestore={(id) => act(api.restore(id))} />
       {/each}
     </ul>
+    {#if shown.length > upTo}
+      <p class="more"><button type="button" onclick={() => (upTo += PAGE)}>Show {num(Math.min(PAGE, shown.length - upTo))} more</button> <span class="hint">{num(upTo)} of {num(shown.length)} shown</span></p>
+    {/if}
     {#if status === 'resolved'}<p class="hint">The {num(shown.length)} most recently resolved.</p>{/if}
   {/if}
 </section>
@@ -116,5 +127,6 @@
   .bar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .tabs { width: fit-content; max-width: 100%; overflow-x: auto; }
   .tabs button[aria-selected='true'] { background: var(--chip); color: var(--chip-text); font-weight: 600; }
+  .more { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 0; }
   .list { list-style: none; margin: 0; padding: 0; overflow: hidden; }
 </style>

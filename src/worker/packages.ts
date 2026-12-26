@@ -8,6 +8,7 @@
 
 import { groupsFor, inScope, LOCKFILE_KINDS, repoFor, type Config, type LockfileKind, type PackageRepo } from '../shared/config';
 import { quoted } from '../shared/findings';
+import { grouped } from '../shared/grouped';
 import type { AdvisorySeverity, Finding, Gap, PackageAdvisory, PackageItem, PackagesView, RepoLayout, WorkerPackages } from '../shared/types';
 import { finding } from './checks';
 import { allowedFetch, OPTIONAL_HOSTS } from './net';
@@ -718,27 +719,30 @@ async function fetchGithubRaw(token: string, url: string, repo: PackageRepo, fil
 
 /** Lists GitHub repositories the fine-grained GITHUB_TOKEN can read, filtered by GITHUB_REPO_ALLOWLIST. */
 export async function listGithubRepos(token: string, allowlist: string[] | null = null): Promise<{ repos: string[]; owner: string | null; error?: string }> {
-  const res = await allowedFetch('https://api.github.com/user/repos?per_page=100&sort=updated', {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'ambersight-packages',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
-    redirect: 'manual',
-  });
-  if (res.status === 401) return { repos: [], owner: null, error: 'GitHub rejected GITHUB_TOKEN (expired or invalid).' };
-  if (res.status === 403) return { repos: [], owner: null, error: 'GITHUB_TOKEN could not list repositories (ensure Metadata: Read-only is enabled on the token).' };
-  if (res.status >= 300 && res.status < 400) return { repos: [], owner: null, error: 'GitHub redirected the repository list request.' };
-  if (!res.ok) return { repos: [], owner: null, error: `GitHub answered ${res.status}.` };
-  const items = (await res.json()) as { full_name?: unknown }[];
-  if (!Array.isArray(items)) return { repos: [], owner: null };
   const validRepo = /^[A-Za-z0-9-]{1,39}\/[\w.-]{1,100}$/;
-  const repos = [...new Set(
-    items
-      .map((r) => (typeof r?.full_name === 'string' ? r.full_name : ''))
-      .filter((n) => validRepo.test(n) && repoAllowed(allowlist, n)),
-  )].sort((a, b) => a.localeCompare(b));
+  const names: string[] = [];
+  // GitHub answers at most 100 repositories a page: read on until a short page, up to 1,000 in all.
+  for (let page = 1; page <= 10; page++) {
+    const res = await allowedFetch(`https://api.github.com/user/repos?per_page=100&sort=full_name&page=${page}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'ambersight-packages',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      redirect: 'manual',
+    });
+    if (res.status === 401) return { repos: [], owner: null, error: 'GitHub rejected GITHUB_TOKEN (expired or invalid).' };
+    if (res.status === 403) return { repos: [], owner: null, error: 'GITHUB_TOKEN could not list repositories (ensure Metadata: Read-only is enabled on the token).' };
+    if (res.status >= 300 && res.status < 400) return { repos: [], owner: null, error: 'GitHub redirected the repository list request.' };
+    if (!res.ok) return { repos: [], owner: null, error: `GitHub answered ${res.status}.` };
+    const items = (await res.json()) as { full_name?: unknown }[];
+    if (!Array.isArray(items)) break;
+    for (const r of items) if (typeof r?.full_name === 'string') names.push(r.full_name);
+    if (items.length < 100) break;
+  }
+  const repos = [...new Set(names.filter((n) => validRepo.test(n) && repoAllowed(allowlist, n)))]
+    .sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base', numeric: true }));
   const owners = [...new Set(repos.map((r) => r.split('/')[0]))];
   return { repos, owner: owners.length === 1 ? owners[0] : (owners[0] ?? null) };
 }
@@ -1024,23 +1028,23 @@ function readFrom(repo: PackageRepo): string {
 
 /**
  * Findings per Worker: outdated direct dependencies, known vulnerabilities (when OSV is on),
- * or a lockfile that could not be read.
+ * or a lockfile that could not be read. A failed read fixes nothing, so what the last lockfile showed
+ * stays (a repository outside the allowlist has nothing stored).
  * Packages from elsewhere get no advice: a newer public package of the same name is not an update.
  */
 export function packageFindings(config: Config, account: string, rows: PackageRow[], errors: Map<string, string>, visible?: Set<string>): Finding[] {
   if (!config.modules.packages) return [];
   const out: Finding[] = [];
+  const byScript = grouped(rows, (r) => r.script);
   for (const [script, error] of errors) {
     const repo = repoFor(config, account, script);
     if (!repo || (visible && !visible.has(script))) continue;
-    out.push(finding('packages', script, 'lockfile-unreadable', 'warning', `Ambersight could not read this Worker's packages: ${error}`,
+    out.push(finding('packages', script, 'lockfile-unreadable', 'warning', `Ambersight could not read this Worker's packages: ${error}${byScript.has(script) ? ' Any other package findings for it are from the last lockfile that could be read.' : ''}`,
       { repo: repo.repo }, 'Check the repository, lockfile format, folder and branch in Settings › Packages, and that GITHUB_TOKEN can read the repository.', DOCS));
   }
-  const byScript = new Map<string, PackageRow[]>();
-  for (const r of rows) byScript.set(r.script, [...(byScript.get(r.script) ?? []), r]);
   for (const [script, list] of byScript) {
     const repo = repoFor(config, account, script);
-    if (!repo || errors.has(script) || (visible && !visible.has(script))) continue;
+    if (!repo || (visible && !visible.has(script))) continue;
     const compared = list.filter((r) => isCompared(r.source));
 
     // 1. Outdated versions: runtime major behind = warning; dev-only major or minor/patch = info.
@@ -1159,7 +1163,7 @@ export async function buildPackages(db: D1Database, account: string, config: Con
     db.prepare('SELECT name, tags, packages_checked_at, packages_error FROM workers WHERE account = ?1').bind(account),
     db.prepare(packagesQuerySql(config.modules.packagesOsv, false)).bind(account),
   ]);
-  const rows = rowsR.results as (RawPackageDbRow & { script: string })[];
+  const rowsBy = grouped(rowsR.results as (RawPackageDbRow & { script: string })[], (r) => r.script);
   for (const w of workersR.results as { name: string; tags: string | null; packages_checked_at: string | null; packages_error: string | null }[]) {
     if (!inScope(config, w.name, groupsFor(config, w.name, w.tags ? (JSON.parse(w.tags) as string[]) : []))) continue;
     const repo = repoFor(config, account, w.name);
@@ -1169,7 +1173,7 @@ export async function buildPackages(db: D1Database, account: string, config: Con
     }
     view.workers.push({
       name: w.name,
-      ...formatWorkerPackages(repo, w.packages_checked_at, w.packages_error, rows.filter((r) => r.script === w.name), allowlist),
+      ...formatWorkerPackages(repo, w.packages_checked_at, w.packages_error, rowsBy.get(w.name) ?? [], allowlist),
     });
   }
   view.unmappedWorkers!.sort((a, b) => a.localeCompare(b));

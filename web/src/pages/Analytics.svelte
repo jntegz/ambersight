@@ -4,7 +4,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { AnalyticsView, MetricTotals, Range } from '../../../src/shared/types';
-  import Chart from '../components/Chart.svelte';
+  import Chart, { bucketLabel } from '../components/Chart.svelte';
   import CompareWorkers from '../components/CompareWorkers.svelte';
   import Icon from '../components/Icon.svelte';
   import RangePicker from '../components/RangePicker.svelte';
@@ -21,7 +21,7 @@
   let tab = $state<Tab>(untrack(() => (['trends', 'cost', 'limits', 'reliability'].includes(params.get('tab') ?? '') ? (params.get('tab') as Tab) : 'trends')));
   let data = $state<AnalyticsView | null>(null);
   // Compare mode: up to 4 Workers, kept in the URL.
-  let compared = $state<string[]>(untrack(() => (params.get('compare') ?? '').split(',').filter(Boolean).slice(0, 4)));
+  let compared = $state<string[]>(untrack(() => [...new Set((params.get('compare') ?? '').split(',').filter(Boolean))].slice(0, 4)));
   function toggleCompare(name: string) {
     compared = compared.includes(name) ? compared.filter((n) => n !== name) : [...compared, name].slice(-4);
     setParam('compare', compared.join(',') || null);
@@ -227,7 +227,7 @@
                 <td class="r num">{ms(cpuPer(w.totals))}</td>
                 <td class="r num">{w.totals.requests ? (w.totals.subrequests / w.totals.requests).toFixed(2) : '–'}</td>
                 <td class="r num" class:hot={w.totals.exceeded > 0}>{num(w.totals.exceeded)}</td>
-                <td class="spark-col"><Sparkline values={w.spark} label="Requests for {w.name}" height={24} /></td>
+                <td class="spark-col"><Sparkline values={w.spark} buckets={range === '24h' ? labels.map((t) => `${bucketLabel(t, 'hour', true)}`) : null} label="Requests for {w.name}" height={24} /></td>
               </tr>
             {:else}
               <tr><td colspan="10" class="muted">No Worker matches.</td></tr>
@@ -308,7 +308,7 @@
                 <td class="r num">{s.growthPerDay == null ? '–' : `${s.growthPerDay >= 0 ? '+' : '−'}${bytes(Math.abs(s.growthPerDay))}`}</td>
                 <td class="r num">{s.limit ? bytes(s.limit) : 'None'}</td>
                 <td class="r num" class:hot={!!s.capDate}>{s.capDate ? capDay(s.capDate) : '–'}</td>
-                <td class="spark-col">{#if s.days.length > 1}<Sparkline values={s.days.map((d) => d.bytes)} label="Size of {s.label}" height={24} hot={!!s.capDate} />{/if}</td>
+                <td class="spark-col">{#if s.days.length > 1}<Sparkline values={s.days.map((d) => d.bytes)} buckets={s.days.map((d) => bucketLabel(d.day, 'day'))} format={bytes} label="Size of {s.label}" height={24} hot={!!s.capDate} />{/if}</td>
               </tr>
             {:else}<tr><td colspan="6" class="muted">Storage sizes are read once a day; the first ones appear after the next daily refresh.</td></tr>{/each}
           </tbody>

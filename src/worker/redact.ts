@@ -106,6 +106,8 @@ export function sqlShape(query: string): string {
   const lists: boolean[] = [];
   let prev = '';
   let rowClosed = false;
+  /** Inside CREATE INDEX, up to its WHERE: every quoted word there names an index, a table or a column. */
+  let naming = false;
   const emit = (text: string, significant = text) => {
     out.push(text);
     prev = significant.toUpperCase();
@@ -131,7 +133,7 @@ export function sqlShape(query: string): string {
     } else if (c === '"' || c === '`' || c === '[') {
       const end = c === '[' ? (sql.indexOf(']', i) + 1 || sql.length) : quoteEnd(sql, i, c);
       const inner = sql.slice(i + 1, end - 1);
-      const clearlyName = c !== '"' || TABLE_BEFORE.has(prev) || prev === '.' || dotFollows(sql, end);
+      const clearlyName = c !== '"' || naming || TABLE_BEFORE.has(prev) || prev === '.' || dotFollows(sql, end);
       if (!clearlyName || !PLAIN_IDENT.test(inner) || lists.at(-1) === true) emit('?');
       else emit(sql.slice(i, end), 'name');
       i = end;
@@ -154,7 +156,10 @@ export function sqlShape(query: string): string {
     } else if (IDENT_START.test(c)) {
       let j = i + 1;
       while (j < sql.length && IDENT_PART.test(sql[j])) j++;
-      emit(sql.slice(i, j));
+      const word = sql.slice(i, j);
+      if (/^index$/i.test(word) && (prev === 'CREATE' || prev === 'UNIQUE')) naming = true;
+      else if (/^where$/i.test(word)) naming = false;
+      emit(word);
       i = j;
     } else if (c === '(') {
       lists.push(prev === 'IN' || prev === 'VALUES' || (prev === ',' && rowClosed));
@@ -168,6 +173,7 @@ export function sqlShape(query: string): string {
     } else {
       const two = sql.slice(i, i + 2);
       const op = ['<=', '>=', '<>', '!=', '==', '||'].includes(two) ? two : c;
+      if (op === ';') naming = false;
       emit(op);
       i += op.length;
     }

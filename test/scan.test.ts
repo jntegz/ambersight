@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultConfig } from '../src/shared/config';
 import { buildWorkerDetail } from '../src/worker/analytics';
-import { getAccountState, getSettings, setAccountState, setSettings, upsertAccount } from '../src/worker/db';
+import { getAccountState, setAccountState, setSettings, upsertAccount } from '../src/worker/db';
 import type { Env } from '../src/worker/env';
 import { buildOverview, buildSelfCost, buildTimeline } from '../src/worker/overview';
 import { runScan } from '../src/worker/scan';

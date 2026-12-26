@@ -3,6 +3,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { bucketId, resourceLabel } from '../../../src/shared/buckets';
   import { quoted } from '../../../src/shared/findings';
   import type { MetricTotals, Range, WorkerDetail } from '../../../src/shared/types';
   import Chart, { bucketLabel } from '../components/Chart.svelte';
@@ -365,7 +366,7 @@
               {#if data.bindings == null}<span class="muted">Read on a later scan</span>
               {:else if !data.bindings.length}<span class="muted">None</span>
               {:else}
-                <ul class="bindings">{#each data.bindings as b (b.name)}<li><span class="mono">{b.name}</span> <span class="muted">{b.type.replace(/_/g, ' ')}{b.target ? ` → ${b.target}` : ''}</span></li>{/each}</ul>
+                <ul class="bindings">{#each data.bindings as b (b.name)}<li><span class="mono">{b.name}</span> <span class="muted">{b.type.replace(/_/g, ' ')}{b.target ? ` → ${b.type === 'r2_bucket' ? resourceLabel({ kind: 'r2', id: bucketId(b.target, b.jurisdiction), name: null }) : b.target}` : ''}</span></li>{/each}</ul>
               {/if}
             </dd>
           </div>

@@ -15,12 +15,16 @@ export interface ChangeFacts {
   removedBindings: { script: string; name: string; at: string }[];
   /** Audit log entries from the last 7 days, newest first. */
   audit: { id: string; at: string; actor: string | null; action: string; description: string | null; product: string | null; resourceType: string | null; resourceId: string | null }[];
-  /** Pages projects; null until a listing has loaded once (so nothing looks dangling by mistake). */
+  /** Pages projects as last listed; null until a listing has loaded once. */
   pages: { name: string; subdomain: string | null; domains: string[]; latest: { id: string; createdOn: string; status: string; stage: string; environment: string; branch: string | null } | null }[] | null;
+  /** False when those are not all the projects there are, so that none can be called missing. */
+  pagesComplete?: boolean;
   certs: { id: string; zone: string; type: string; status: string; hosts: string[]; expiresOn: string | null; errors: string[] }[];
   /** CNAME records pointing at workers.dev or pages.dev. */
   dns: { id: string; name: string; zone: string; target: string }[];
   d1Queries: { hash: string; database: string; query: string; rowsRead: number; rowsReturned: number; runs: number }[];
+  /** Indexes Cloudflare suggests, the most useful first. */
+  d1Indexes?: { hash: string; database: string; sql: string; high: boolean; rowsRead: number; runs: number }[];
   /** Every Worker in the account, in scope or not: a DNS record to an out-of-scope Worker is not dangling. */
   workerNames: Set<string>;
   workersSubdomain: string | null;
@@ -37,6 +41,7 @@ const DOCS = {
   bindings: 'https://developers.cloudflare.com/workers/configuration/environment-variables/',
   limits: 'https://developers.cloudflare.com/workers/platform/limits/',
   d1: 'https://developers.cloudflare.com/d1/observability/find-expensive-queries/',
+  d1Indexes: 'https://developers.cloudflare.com/d1/observability/metrics-analytics/index-recommendations/',
 };
 
 const DAY = 86_400_000;
@@ -163,7 +168,10 @@ export function certFindings(now: Date, c: ChangeFacts): Finding[] {
  */
 export function dnsFindings(c: ChangeFacts): Finding[] {
   const out: Finding[] = [];
-  const projects = c.pages ? new Set(c.pages.map((p) => p.name)) : null;
+  // Cloudflare adds a suffix to a name that is taken, so a project's address can differ from its
+  // name, and the address without the suffix is then somebody else's project.
+  const label = (p: { name: string; subdomain: string | null }) => (p.subdomain ?? p.name).toLowerCase().replace(/\.pages\.dev$/, '');
+  const projects = c.pages && c.pagesComplete !== false ? new Set(c.pages.map(label)) : null;
   for (const r of c.dns) {
     if (r.target.endsWith('.pages.dev') && projects) {
       const labels = r.target.slice(0, -'.pages.dev'.length).split('.');
@@ -171,9 +179,9 @@ export function dnsFindings(c: ChangeFacts): Finding[] {
       if (!projects.has(project)) {
         out.push(finding(
           'security', '*', `dangling-pages-${r.id}`, 'critical',
-          `${r.name} points at ${r.target}, but there is no Pages project ${project} in this account.`,
+          `${r.name} points at ${r.target}, but no Pages project in this account has the address ${project}.pages.dev.`,
           { record: r.name, target: r.target, zone: r.zone },
-          'Anyone can create a Pages project with that name and serve content on your hostname. Delete the DNS record, or point it at a project you own.',
+          'Whoever holds a Pages project of that name, or creates one, serves content on your hostname. Delete the DNS record, or point it at a project you own.',
           DOCS.dns,
         ));
       }
@@ -305,6 +313,17 @@ export function d1QueryFindings(c: ChangeFacts): Finding[] {
   return out;
 }
 
+/** Cloudflare's own index suggestions. Its model writes them and nobody has run them, so the fix says to test first. */
+export function d1IndexFindings(c: ChangeFacts): Finding[] {
+  return (c.d1Indexes ?? []).map((i) => finding(
+    'usage', '*', `d1-missing-index-${i.hash}`, i.high ? 'warning' : 'info',
+    `Cloudflare suggests an index for the D1 database ${i.database}${i.rowsRead ? `: the queries it would help read about ${fmt(i.rowsRead)} rows in a day` : ''}.`,
+    { database: i.database, index: i.sql, ...(i.rowsRead ? { rowsRead: Math.round(i.rowsRead) } : {}), ...(i.runs ? { runs: Math.round(i.runs) } : {}) },
+    'Test the statement on a copy first: Cloudflare\'s AI wrote it and did not check it against your tables. Then add it as a migration. An index makes reads cheaper, and every write to the table a little dearer.',
+    DOCS.d1Indexes,
+  ));
+}
+
 /** Everything in this file, respecting the module switches. */
 export function changeFindings(now: Date, plan: 'free' | 'paid', meta: WorkerMeta[], c: ChangeFacts, config: Config, tf: (n: string) => Thresholds): Finding[] {
   const m = config.modules;
@@ -313,6 +332,6 @@ export function changeFindings(now: Date, plan: 'free' | 'paid', meta: WorkerMet
   if (m.security) out.push(...auditFindings(c), ...certFindings(now, c), ...dnsFindings(c));
   if (m.timeline) out.push(...rolloutFindings(now, c, tf));
   if (m.drift) out.push(...driftFindings(meta, c, plan));
-  if (m.usage) out.push(...d1QueryFindings(c));
+  if (m.usage) out.push(...d1QueryFindings(c), ...d1IndexFindings(c));
   return out;
 }

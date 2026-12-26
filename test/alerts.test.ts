@@ -785,6 +785,12 @@ describe('D1 query text', () => {
     // A backslash escapes nothing in SQLite, so the literal after this one is still found.
     [`LIKE 'x' ESCAPE '\\' AND email = 'alice@example.com'`, 'LIKE ? ESCAPE ? AND email = ?'],
     [`SELECT * FROM t /* never closed secret`, 'SELECT * FROM t'],
+    // In CREATE INDEX a quoted word is a name, up to the condition of a partial index.
+    [`CREATE INDEX "idx_users_email" ON "users"("email")`, 'CREATE INDEX "idx_users_email" ON "users"("email")'],
+    [`create unique index if not exists "i" on "t" ("a" DESC, lower("b")) where "state" = "secret" and c = 'x'`, 'create unique index if not exists "i" on "t" ("a" DESC, lower("b")) where ? = ? and c = ?'],
+    [`CREATE INDEX "i" ON "t"("a"); SELECT * FROM t WHERE a = "secret"`, 'CREATE INDEX "i" ON "t"("a"); SELECT * FROM t WHERE a = ?'],
+    [`CREATE INDEX "not a plain name" ON t(a)`, 'CREATE INDEX ? ON t(a)'],
+    [`SELECT "index", "hunter2" FROM t`, 'SELECT ?, ? FROM t'],
   ])('reduces %s', (raw, shape) => {
     expect(sqlShape(raw)).toBe(shape);
     expect(sqlShape(shape)).toBe(shape);
@@ -975,5 +981,38 @@ describe('names from Cloudflare', () => {
     // The label from Settings, never the name from Cloudflare.
     expect(html).toContain('Shop &amp; Co');
     expect(html).not.toContain('Evil');
+  });
+});
+
+describe('a webhook that never answers', () => {
+  it('is given up on after a time limit, and the e-mail already sent still counts as sent', async () => {
+    const limits: number[] = [];
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      limits.push(ms);
+      const c = new AbortController();
+      setTimeout(() => c.abort(new Error('The operation timed out')), 5);
+      return c.signal;
+    });
+    try {
+      // Accepts the request and answers only when it is aborted.
+      vi.stubGlobal('fetch', (_u: string, init?: RequestInit) => new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+      }));
+      const { env, sent } = setup({ WEBHOOK_URL: SLACK });
+      await accounts(env, 'acc1');
+      await addFinding(env, 'a');
+      const config = defaultConfig();
+      config.alerts.critical.instant = 'both';
+      const run = sendAlerts(env, NOW, config);
+      const warnings = await Promise.race([run, new Promise<null>((r) => setTimeout(() => r(null), 1_000))]);
+      expect(warnings, 'sendAlerts is still waiting for the webhook').not.toBeNull();
+      expect(warnings!.some((w) => w.startsWith('Webhook alert failed'))).toBe(true);
+      expect(limits).toEqual([10_000]);
+      expect(sent.length).toBeGreaterThan(0);
+      const row = await env.DB.prepare('SELECT notified_email_at AS email, notified_webhook_at AS hook FROM findings').first();
+      expect(row).toEqual({ email: NOW.toISOString(), hook: null });
+    } finally {
+      timeout.mockRestore();
+    }
   });
 });

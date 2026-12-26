@@ -381,6 +381,25 @@ describe('scan with the Packages check', () => {
     expect(after.results.map((r) => r.code)).toEqual(['outdated']);
   });
 
+  it('keeps the findings from the last lockfile it read while GitHub rejects the token', async () => {
+    const osv = { batch: { 'hono@3.12.0': ['GHSA-test-1234'] }, vulns: { 'GHSA-test-1234': { severity: 'HIGH' } } };
+    const e = await setup({ osv: true, repos: { api: { repo: 'acme/api' } } });
+    const state = async () => Object.fromEntries((await e.DB.prepare(`SELECT code, status || ' ' || severity || ' ' || reopen_count AS v FROM findings WHERE module = 'packages'`)
+      .all<{ code: string; v: string }>()).results.map((r) => [r.code, r.v]));
+    await scanWith({ lockfiles: LOCKS, npm: NPM, osv }, e, NOW);
+    expect(await state()).toEqual({ outdated: 'open warning 0', vulnerable: 'open critical 0' });
+    await e.DB.prepare(`UPDATE findings SET status = 'acknowledged' WHERE code = 'outdated'`).run();
+
+    await scanWith({ lockfiles: { 'acme/api/package-lock.json': 401 }, npm: NPM, osv }, e, new Date(NOW.getTime() + 25 * 3_600_000));
+    expect(await state()).toEqual({ outdated: 'acknowledged warning 0', vulnerable: 'open critical 0', 'lockfile-unreadable': 'open warning 0' });
+    const unreadable = await e.DB.prepare(`SELECT message FROM findings WHERE code = 'lockfile-unreadable'`).first<{ message: string }>();
+    expect(unreadable!.message).toContain('Any other package findings for it are from the last lockfile that could be read.');
+
+    // Read again with the packages updated: now they are fixed.
+    await scanWith({ lockfiles: { 'acme/api/package-lock.json': lock({ hono: '4.6.0' }) }, npm: NPM, osv }, e, new Date(NOW.getTime() + 50 * 3_600_000));
+    expect(await state()).toEqual({ outdated: 'resolved warning 0', vulnerable: 'resolved critical 0', 'lockfile-unreadable': 'resolved warning 0' });
+  });
+
   it('treats a GitHub redirect as an error instead of following it with the token', async () => {
     stub({ lockfiles: { 'acme/api/package-lock.json': 301 } });
     const e = await setup({ repos: { api: { repo: 'acme/api' } } });
@@ -759,6 +778,22 @@ packages:
     const filtered = await listGithubRepos('ghtok', repoAllowlist('acme'));
     expect(filtered.repos).toEqual(['acme/allowed']);
     expect(filtered.owner).toBe('acme');
+
+    // 7. More than 100 repositories: every page is read, and the list comes back A–Z whatever the case.
+    const pages = [
+      Array.from({ length: 100 }, (_, i) => ({ full_name: `acme/repo-${i}` })),
+      [{ full_name: 'acme/Zeta' }, { full_name: 'acme/alpha' }],
+    ];
+    const pageFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const page = Number(new URL(String(input)).searchParams.get('page'));
+      return new Response(JSON.stringify(pages[page - 1] ?? []), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', pageFetch);
+    const many = await listGithubRepos('ghtok');
+    expect(pageFetch).toHaveBeenCalledTimes(2);
+    expect(many.repos).toHaveLength(102);
+    expect(many.repos.slice(0, 4)).toEqual(['acme/alpha', 'acme/repo-0', 'acme/repo-1', 'acme/repo-2']);
+    expect(many.repos.at(-1)).toBe('acme/Zeta');
   });
 
   it('picks the OSV fixed version matching the locked major line for multi-major advisories', async () => {
